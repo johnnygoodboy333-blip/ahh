@@ -155,11 +155,16 @@ jobs:
           if (-not $downloaded) { throw "Failed to download RobloxApp.zip for $hash" }
 
           Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
-          foreach ($name in @("RobloxPlayerBeta.exe", "RobloxPlayerBeta.dll", "WebView2Loader.dll")) {
+          foreach ($name in @("RobloxPlayerBeta.exe", "RobloxPlayerBeta.dll")) {
             $found = Get-ChildItem -Path $extractDir -Filter $name -Recurse | Select-Object -First 1
             if (-not $found) { throw "Missing $name in $hash-RobloxApp.zip" }
             Copy-Item -Force $found.FullName (Join-Path $rawDir $name)
             Write-Host "Staged $name ($($found.Length) bytes)"
+          }
+          $wv2 = Get-ChildItem -Path $extractDir -Filter "WebView2Loader.dll" -Recurse | Select-Object -First 1
+          if ($wv2) {
+            Copy-Item -Force $wv2.FullName (Join-Path $rawDir "WebView2Loader.dll")
+            Write-Host "Staged WebView2Loader.dll ($($wv2.Length) bytes)"
           }
 
       - name: Run Offline Decryption
