@@ -1129,19 +1129,37 @@ static void hook_cpuid_cb(uc_engine* uc, void*) {
     uc_reg_read(uc, UC_X86_REG_RCX, &rcx);
     const std::uint32_t leaf = static_cast<std::uint32_t>(rax);
     const std::uint32_t subleaf = static_cast<std::uint32_t>(rcx);
-    int cpu[4]{};
-    if (leaf >= 0x40000000U && leaf <= 0x400000FFU) {
-        cpu[0] = cpu[1] = cpu[2] = cpu[3] = 0;
-    } else {
-        __cpuidex(cpu, static_cast<int>(leaf), static_cast<int>(subleaf));
-        if (leaf == 1) {
-            cpu[2] &= ~(1 << 31); // Clear HypervisorPresent bit
-        }
+    std::uint32_t cpu[4]{};
+    auto set4 = [&](std::uint32_t a, std::uint32_t b, std::uint32_t c, std::uint32_t d) {
+        cpu[0] = a; cpu[1] = b; cpu[2] = c; cpu[3] = d;
+    };
+    switch (leaf) {
+        case 0x0U:        set4(0x20U, 0x756e6547U, 0x6c65746eU, 0x49656e69U); break;
+        case 0x1U:        set4(0xb06f2U, 0x20800800U, 0x7ffaf38bU, 0xbfcbfbffU); break;
+        case 0x2U:        set4(0xfeff01U, 0xf0U, 0U, 0U); break;
+        case 0x4U:        if (subleaf == 0U) set4(0xfc004121U, 0x2c0003fU, 0x3fU, 0U); break;
+        case 0x5U:        set4(0x40U, 0x40U, 3U, 0x2020U); break;
+        case 0x6U:        set4(0x9f8ff3U, 2U, 0x409U, 0x40003U); break;
+        case 0x7U:        if (subleaf == 0U) set4(2U, 0x239c27a9U, 0x184007a4U, 0xbc18c410U); break;
+        case 0xaU:        set4(0x7300605U, 0U, 7U, 0x8603U); break;
+        case 0xbU:        if (subleaf == 0U) set4(1U, 2U, 0x100U, 0x20U); break;
+        case 0xdU:        if (subleaf == 0U) set4(7U, 0x340U, 0x340U, 0U); break;
+        case 0x14U:       if (subleaf == 0U) set4(1U, 0x5fU, 7U, 0U); break;
+        case 0x15U:       set4(2U, 0x78U, 0x249f000U, 0U); break;
+        case 0x80000000U: set4(0x80000008U, 0U, 0U, 0U); break;
+        case 0x80000001U: set4(0U, 0U, 0x121U, 0x2c100800U); break;
+        case 0x80000002U: set4(0x68743331U, 0x6e654720U, 0x746e4920U, 0x52286c65U); break;
+        case 0x80000003U: set4(0x6f432029U, 0x54286572U, 0x6920294dU, 0x33312d37U); break;
+        case 0x80000004U: set4(0x48303037U, 0x58U, 0U, 0U); break;
+        case 0x80000006U: set4(0U, 0U, 0x5007040U, 0U); break;
+        case 0x80000007U: set4(0U, 0U, 0U, 0x100U); break;
+        case 0x80000008U: set4(0x3027U, 0U, 0U, 0U); break;
+        default: break;
     }
-    std::uint64_t r_eax = static_cast<std::uint32_t>(cpu[0]);
-    std::uint64_t r_ebx = static_cast<std::uint32_t>(cpu[1]);
-    std::uint64_t r_ecx = static_cast<std::uint32_t>(cpu[2]);
-    std::uint64_t r_edx = static_cast<std::uint32_t>(cpu[3]);
+    std::uint64_t r_eax = cpu[0];
+    std::uint64_t r_ebx = cpu[1];
+    std::uint64_t r_ecx = cpu[2];
+    std::uint64_t r_edx = cpu[3];
     uc_reg_write(uc, UC_X86_REG_RAX, &r_eax);
     uc_reg_write(uc, UC_X86_REG_RBX, &r_ebx);
     uc_reg_write(uc, UC_X86_REG_RCX, &r_ecx);
