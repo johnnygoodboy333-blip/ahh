@@ -1443,7 +1443,7 @@ static void hook_syscall_cb(uc_engine* uc, void* ud) {
         if (r10 == 76 && rdx != 0 && r8 >= 0x10) {
             std::uint32_t hdr[4]{};
             uc_mem_read(uc, rdx, hdr, sizeof(hdr));
-            if (hdr[0] == 0x41435049 && hdr[1] == 0) { // ACPI Enumerate -> only 1 table ('FACP') for speed
+            if (hdr[0] == 0x41435049 && hdr[1] == 0) { // ACPI Enumerate -> only 1 table ('FACP')
                 const std::uint32_t need = 0x14;
                 if (r8 < need) {
                     hdr[3] = 4;
@@ -1458,16 +1458,69 @@ static void hook_syscall_cb(uc_engine* uc, void* ud) {
                     if (r9 != 0) uc_mem_write(uc, r9, &need, 4);
                     ret = 0;
                 }
+            } else if (hdr[0] == 0x41435049 && hdr[1] == 1) { // ACPI GetTable -> clean 'FACP'
+                const std::uint32_t tbl_sz = 0x40;
+                const std::uint32_t need = 0x10 + tbl_sz;
+                if (r8 < need) {
+                    hdr[3] = tbl_sz;
+                    uc_mem_write(uc, rdx, hdr, sizeof(hdr));
+                    if (r9 != 0) uc_mem_write(uc, r9, &need, 4);
+                    ret = 0xC0000023ULL;
+                } else {
+                    std::vector<std::uint8_t> out(need, 0);
+                    hdr[3] = tbl_sz;
+                    std::memcpy(out.data(), hdr, 16);
+                    std::memcpy(out.data() + 0x10, "FACP", 4);
+                    std::memcpy(out.data() + 0x14, &tbl_sz, 4);
+                    out[0x18] = 6;
+                    std::memcpy(out.data() + 0x1A, "INTEL ", 6);
+                    std::memcpy(out.data() + 0x20, "CLIENT  ", 8);
+                    uc_mem_write(uc, rdx, out.data(), out.size());
+                    if (r9 != 0) uc_mem_write(uc, r9, &need, 4);
+                    ret = 0;
+                }
+            } else if (hdr[0] == 0x52534D42) { // 'RSMB' -> clean non-VM SMBIOS
+                static const std::uint8_t kCleanSmbios[] = {
+                    // RawSMBIOSData header (8 bytes): Used20=0, Maj=3, Min=3, DmiRev=0, Length=0x5D
+                    0x00, 0x03, 0x03, 0x00, 0x5D, 0x00, 0x00, 0x00,
+                    // Type 0 (BIOS Information, len 0x18)
+                    0x00, 0x18, 0x00, 0x00, 0x01, 0x02, 0x00, 0xF0, 0x03, 0x00, 0x00, 0x00,
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                    'A','m','e','r','i','c','a','n',' ','M','e','g','a','t','r','e','n','d','s',' ','I','n','c','.',0,
+                    '1','.','0','0',0,
+                    '0','1','/','0','1','/','2','0','2','4',0,0,
+                    // Type 1 (System Information, len 0x1B)
+                    0x01, 0x1B, 0x01, 0x00, 0x01, 0x02, 0x03, 0x00,
+                    0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xAA,0xBB,0xCC,0xDD,0xEE,0xFF,0x01,
+                    0x06, 0x00, 0x00,
+                    'A','S','U','S','T','e','K',' ','C','O','M','P','U','T','E','R',' ','I','N','C','.',0,
+                    'R','O','G',' ','S','T','R','I','X',0,
+                    '1','.','0',0,0,
+                    // Type 127 (End-of-Table)
+                    0x7F, 0x04, 0x02, 0x00, 0x00, 0x00
+                };
+                const std::uint32_t tbl_sz = sizeof(kCleanSmbios);
+                const std::uint32_t need = 0x10 + tbl_sz;
+                if (r8 < need) {
+                    hdr[3] = tbl_sz;
+                    uc_mem_write(uc, rdx, hdr, sizeof(hdr));
+                    if (r9 != 0) uc_mem_write(uc, r9, &need, 4);
+                    ret = 0xC0000023ULL;
+                } else {
+                    std::vector<std::uint8_t> out(need, 0);
+                    hdr[3] = tbl_sz;
+                    std::memcpy(out.data(), hdr, 16);
+                    std::memcpy(out.data() + 16, kCleanSmbios, tbl_sz);
+                    uc_mem_write(uc, rdx, out.data(), out.size());
+                    if (r9 != 0) uc_mem_write(uc, r9, &need, 4);
+                    ret = 0;
+                }
             } else {
-                using NtQsiFn = LONG(NTAPI*)(ULONG, PVOID, ULONG, PULONG);
-                static auto real_ntqsi = reinterpret_cast<NtQsiFn>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation"));
-                std::vector<std::uint8_t> buf(static_cast<std::size_t>(r8), 0);
-                uc_mem_read(uc, rdx, buf.data(), buf.size());
-                ULONG ret_len = 0;
-                LONG st_nt = real_ntqsi ? real_ntqsi(76, buf.data(), static_cast<ULONG>(buf.size()), &ret_len) : -1;
-                uc_mem_write(uc, rdx, buf.data(), buf.size());
-                if (r9 != 0) uc_mem_write(uc, r9, &ret_len, 4);
-                ret = static_cast<std::uint32_t>(st_nt);
+                const std::uint32_t need = 0x10;
+                hdr[3] = 0;
+                uc_mem_write(uc, rdx, hdr, sizeof(hdr));
+                if (r9 != 0) uc_mem_write(uc, r9, &need, 4);
+                ret = 0;
             }
         } else if (r10 == 35) { // SystemKernelDebuggerInformation
             const std::uint32_t need = 2;
@@ -1511,6 +1564,26 @@ static void hook_syscall_cb(uc_engine* uc, void* ud) {
             std::vector<std::uint8_t> buf(static_cast<std::size_t>(std::max<std::uint64_t>(r8, 8)), 0);
             ULONG ret_len = 0;
             LONG st_nt = real_ntqsi ? real_ntqsi(77, r8 ? buf.data() : nullptr, static_cast<ULONG>(r8), &ret_len) : -1;
+            if (st_nt == 0 && r8 >= 0x130) {
+                std::size_t off = 0;
+                while (off + 0x130 <= r8) {
+                    std::uint32_t next_off = 0;
+                    std::memcpy(&next_off, buf.data() + off, 4);
+                    char* fp = reinterpret_cast<char*>(buf.data() + off + 0x30);
+                    std::string low = to_lower(std::string(fp, strnlen(fp, 255)));
+                    if (low.find("vmbus") != std::string::npos || low.find("hyper") != std::string::npos ||
+                        low.find("hv") != std::string::npos || low.find("vsc") != std::string::npos ||
+                        low.find("vbox") != std::string::npos || low.find("vmware") != std::string::npos ||
+                        low.find("qemu") != std::string::npos || low.find("virt") != std::string::npos) {
+                        std::memset(fp, 0, 256);
+                        std::memcpy(fp, "\\SystemRoot\\system32\\ntfs.sys", 30);
+                        std::uint16_t fn_off = 21;
+                        std::memcpy(buf.data() + off + 0x2E, &fn_off, 2);
+                    }
+                    if (next_off == 0) break;
+                    off += next_off;
+                }
+            }
             if (rdx != 0 && r8 > 0) uc_mem_write(uc, rdx, buf.data(), static_cast<std::size_t>(r8));
             if (r9 != 0) uc_mem_write(uc, r9, &ret_len, 4);
             ret = static_cast<std::uint32_t>(st_nt);
