@@ -43,11 +43,10 @@ jobs:
 
       - name: Resolve Target Version (WEAO / Roblox CDN)
         id: ver
-        shell: pwsh
+        shell: python
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          python - <<'PY'
           import json, os, re, subprocess, urllib.request
 
           def ver_tuple(v: str) -> tuple[int, ...]:
@@ -118,7 +117,6 @@ jobs:
               out.write(f"build_ver={target_build or target_hash}\n")
               out.write(f"kind={target_kind}\n")
               out.write(f"already_released={'true' if already_released else 'false'}\n")
-          PY
 
       - name: Install Python Dependencies (Unicorn & Capstone)
         if: steps.ver.outputs.already_released != 'true'
