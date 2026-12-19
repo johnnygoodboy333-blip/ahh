@@ -3910,6 +3910,17 @@ int main(int argc, char* argv[]) {
             uc_mem_write(uc, ravasp + 0x4D0, stk_hdr, sizeof(stk_hdr));
             *reinterpret_cast<std::uint32_t*>(a1.data() + 0x00) = ex_code;
             *reinterpret_cast<std::uint32_t*>(a1.data() + 0x18) = n_params;
+            if (veh_mode) {
+                // The VEH handler reassembles bytes 0x18..0x1f after ror(byte,1)
+                // and compares the result with ExceptionAddress (+0x10). Encode
+                // the fault VA the same way so the check passes on any build.
+                std::uint8_t key[8];
+                for (int i = 0; i < 8; ++i) {
+                    const std::uint8_t b = static_cast<std::uint8_t>(fault_va >> (8 * i));
+                    key[i] = static_cast<std::uint8_t>((b << 1) | (b >> 7));
+                }
+                std::memcpy(a1.data() + 0x18, key, sizeof(key));
+            }
             *reinterpret_cast<std::uint64_t*>(a1.data() + 0x10) = fault_va;
             *reinterpret_cast<std::uint64_t*>(a1.data() + 0x20) = ex_info0;
             *reinterpret_cast<std::uint64_t*>(a1.data() + 0x28) = (ex_info1 == ~0ULL - 1ULL) ? fault_va : ex_info1;
