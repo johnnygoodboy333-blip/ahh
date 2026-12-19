@@ -3946,7 +3946,7 @@ int main(int argc, char* argv[]) {
                 // Keep NumberParameters (<4) while giving the derived key a non-zero
                 // value; 0x2ba then calibrates ExceptionAddress to what the handler
                 // computes, so no per-version byte-rotation knowledge is needed.
-                std::uint8_t key[8] = {1, 0, 0, 0, 0, 0, 0, 0};
+                std::uint8_t key[8] = {0, 0, 0, 0, 1, 0, 0, 0};
                 std::memcpy(a1.data() + 0x18, key, sizeof(key));
             }
             *reinterpret_cast<std::uint64_t*>(a1.data() + 0x10) = fault_va;
