@@ -4063,6 +4063,14 @@ int main(int argc, char* argv[]) {
             veh_rva = static_cast<std::uint32_t>(st.veh_handler - kDllBase);
             kued_cands.insert(kued_cands.begin(), veh_rva);
             std::cout << "[+] Registered VEH handler: dll+0x" << std::hex << veh_rva << std::dec << "\n";
+            std::vector<std::uint8_t> veh_bytes(0x400, 0);
+            if (uc_mem_read(uc, kDllBase + veh_rva, veh_bytes.data(), veh_bytes.size()) == UC_ERR_OK) {
+                std::cout << "[VEH-BYTES]";
+                for (std::uint8_t b : veh_bytes) {
+                    std::cout << ' ' << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(b);
+                }
+                std::cout << std::dec << "\n";
+            }
         }
         // Auto-resolve KuedHandler RVA from .byfron __chkstk prologues
         if (st.kued_target >= kDllBase && st.kued_target < kDllBase + dll_pe.size_of_image) {
