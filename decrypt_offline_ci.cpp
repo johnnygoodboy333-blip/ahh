@@ -206,6 +206,7 @@ struct EmuState {
     std::uint32_t out_text_end = 0;
     std::unordered_map<std::uint64_t, std::pair<std::string, std::string>> va_to_export;
     std::unordered_set<std::uint64_t> mapped_stubs;
+    std::vector<std::uint32_t> psc_rvas;
 };
 
 static std::uint32_t find_aob_rva(const std::vector<std::uint8_t>& img, std::initializer_list<int> pat) {
@@ -1125,6 +1126,19 @@ static bool hook_unmapped_cb(uc_engine* uc, uc_mem_type type, std::uint64_t addr
     }
     std::cout << std::dec << "\n";
     return false;
+}
+
+// PageStateCheck gates the decrypt path on r11b being set. The Python decryptor
+// forces that flag at each check site; do the same here or every handler probe
+// takes the non-decrypting branch.
+static void hook_psc_r11_cb(uc_engine* uc, std::uint64_t addr, std::uint32_t, void* ud) {
+    const auto* rvas = reinterpret_cast<const std::vector<std::uint32_t>*>(ud);
+    if (rvas == nullptr || rvas->empty() || addr < kDllBase) return;
+    const std::uint32_t rva = static_cast<std::uint32_t>(addr - kDllBase);
+    if (std::binary_search(rvas->begin(), rvas->end(), rva)) {
+        std::uint64_t one = 1;
+        uc_reg_write(uc, UC_X86_REG_R11, &one);
+    }
 }
 
 static void hook_kued_write_cb(uc_engine* uc, uc_mem_type, std::uint64_t addr, int size, std::int64_t value, void* ud) {
@@ -3248,6 +3262,11 @@ static bool clone_offline_worker(const EmuState& main_st,
     uc_hook_add(uc, &w.h6, UC_HOOK_INTR, reinterpret_cast<void*>(hook_intr_cb), &w.st, 1, 0);
     uc_hook_add(uc, &w.h2, UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED | UC_HOOK_MEM_FETCH_UNMAPPED,
                 reinterpret_cast<void*>(hook_unmapped_cb), &w.st, 1, 0);
+    for (std::uint32_t psc : w.st.psc_rvas) {
+        uc_hook h_psc = 0;
+        uc_hook_add(uc, &h_psc, UC_HOOK_CODE, reinterpret_cast<void*>(hook_psc_r11_cb),
+                    &w.st.psc_rvas, kDllBase + psc, kDllBase + psc);
+    }
     uc_hook_add(uc, &w.h4, UC_HOOK_INSN, reinterpret_cast<void*>(hook_syscall_cb), &w.st, 1, 0, UC_X86_INS_SYSCALL);
     uc_hook_add(uc, &w.h_stop_exe, UC_HOOK_CODE,
                 reinterpret_cast<void*>(+[](uc_engine* u, std::uint64_t, std::uint32_t, void*) { uc_emu_stop(u); }),
@@ -4166,6 +4185,28 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        // Locate PageStateCheck sites (test r11b,1; je ...; gs:[...]) and force r11b=1
+        // when they execute, matching decrypt_rbx.py's emulation environment.
+        static constexpr std::uint8_t kPscPat[6] = {0x41, 0xF6, 0xC3, 0x01, 0x0F, 0x84};
+        static constexpr std::uint8_t kGsPat[3] = {0x65, 0x48, 0x8B};
+        for (std::uint32_t pos = byf_va; pos + 6 <= byf_end; ++pos) {
+            if (std::memcmp(dll_pe.image.data() + pos, kPscPat, sizeof(kPscPat)) != 0) continue;
+            const std::uint32_t look_end = std::min<std::uint32_t>(byf_end, pos + 0x60);
+            for (std::uint32_t q = pos; q + 3 <= look_end; ++q) {
+                if (std::memcmp(dll_pe.image.data() + q, kGsPat, sizeof(kGsPat)) == 0) {
+                    st.psc_rvas.push_back(pos);
+                    break;
+                }
+            }
+        }
+        std::sort(st.psc_rvas.begin(), st.psc_rvas.end());
+        st.psc_rvas.erase(std::unique(st.psc_rvas.begin(), st.psc_rvas.end()), st.psc_rvas.end());
+        for (std::uint32_t psc : st.psc_rvas) {
+            uc_hook h_psc = 0;
+            uc_hook_add(uc, &h_psc, UC_HOOK_CODE, reinterpret_cast<void*>(hook_psc_r11_cb),
+                        &st.psc_rvas, kDllBase + psc, kDllBase + psc);
+        }
+
         std::vector<std::uint8_t> decrypted_text(text_end - text_rva, 0);
         uc_mem_read(uc, kExeBase + text_rva, decrypted_text.data(), decrypted_text.size());
         st.out_text = &decrypted_text;
@@ -4234,7 +4275,17 @@ int main(int argc, char* argv[]) {
                               << " cand=0x" << cand << " end_rip=0x" << erip
                               << " rax=0x" << erax << std::dec << "\n";
                 }
-                if (std::memcmp(orig_probe, decrypted_text.data() + (probe_rva - text_rva), sizeof(orig_probe)) != 0) {
+                // The handler commits decrypted pages either through NtProtectVirtualMemory
+                // (which updates out_text) or straight into the SecretBase view. Accept both.
+                std::uint8_t dec_page[0x1000]{};
+                bool secret_decrypted = false;
+                if (uc_mem_read(uc, st.secret_base + probe_rva, dec_page, sizeof(dec_page)) == UC_ERR_OK &&
+                    calc_entropy(dec_page, sizeof(dec_page)) < 6.8) {
+                    secret_decrypted = true;
+                    std::memcpy(decrypted_text.data() + (probe_rva - text_rva), dec_page, sizeof(dec_page));
+                }
+                if (secret_decrypted ||
+                    std::memcmp(orig_probe, decrypted_text.data() + (probe_rva - text_rva), sizeof(orig_probe)) != 0) {
                     kued_rva = cand;
                     break;
                 }

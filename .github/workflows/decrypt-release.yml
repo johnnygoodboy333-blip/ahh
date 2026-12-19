@@ -188,6 +188,8 @@ jobs:
       - name: Run Offline Decryption
         if: steps.ver.outputs.already_released != 'true'
         shell: pwsh
+        env:
+          RBLX_KUED_VERBOSE: '1'
         run: |
           $hash = "${{ steps.ver.outputs.version_hash }}"
           $argsList = @()
