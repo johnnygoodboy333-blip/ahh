@@ -1,0 +1,48 @@
+name: Repository Validation
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  static-validation:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate GitHub Actions workflows
+        uses: docker://rhysd/actionlint:1.7.7
+        with:
+          args: -color
+
+      - name: Validate Python syntax without executing scripts
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import py_compile
+          import sys
+
+          files = sorted(Path(".").rglob("*.py"))
+          files = [p for p in files if ".git" not in p.parts and "__pycache__" not in p.parts]
+          failed = []
+          for path in files:
+              try:
+                  py_compile.compile(str(path), doraise=True, cfile="/tmp/validation.pyc")
+              except py_compile.PyCompileError as exc:
+                  failed.append(f"{path}: {exc}")
+
+          if failed:
+              print("\n".join(failed), file=sys.stderr)
+              raise SystemExit(1)
+          print(f"Validated Python syntax for {len(files)} file(s); scripts were not executed.")
+          PY
+
+      - name: Check patch whitespace
+        run: git diff --check
