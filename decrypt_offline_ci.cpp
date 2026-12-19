@@ -3985,6 +3985,7 @@ int main(int argc, char* argv[]) {
         *reinterpret_cast<std::uint32_t*>(a1.data() + 0x18) = 2;
         *reinterpret_cast<std::uint64_t*>(a1.data() + 0x20) = 8;
 
+        std::uint64_t kued_ret = kRetStop;
         uc_context* snap_ctx = nullptr;
         uc_context_alloc(uc, &snap_ctx);
         uc_context_save(uc, snap_ctx);
@@ -4039,7 +4040,7 @@ int main(int argc, char* argv[]) {
             const std::uint64_t frame[5] = {fault_va, 0x33, 0x10202, kStackBase + 0x90000ULL, 0x2B};
             uc_mem_write(uc, ravasp + 0x4F0 + 0xA0, frame, sizeof(frame));
             if (ret_site != 0) uc_mem_write(uc, kStackBase + 0x90000ULL, &ret_site, 8);
-            uc_mem_write(uc, ravasp - 8, &kRetStop, 8);
+            uc_mem_write(uc, ravasp - 8, &kued_ret, 8);
             const std::uint64_t eflags = 0x202;
             uc_reg_write(uc, UC_X86_REG_EFLAGS, &eflags);
             const std::uint64_t rsp_k = ravasp - 8;
@@ -4065,7 +4066,7 @@ int main(int argc, char* argv[]) {
             }
             for (int step = 0; step < 64; ++step) {
                 st.resume_rip = 0;
-                uc_err err = uc_emu_start(uc, cur, kRetStop, 300000000ULL, 2000000);
+                uc_err err = uc_emu_start(uc, cur, kued_ret, 300000000ULL, 2000000);
                 if (st.resume_rip != 0) {
                     cur = st.resume_rip;
                     continue;
@@ -4186,6 +4187,15 @@ int main(int argc, char* argv[]) {
                     }
                 }
                 kued_cands.push_back(fn);
+            }
+        }
+
+        // decrypt_rbx.py returns to the first RET in .byfron; mirror that so the
+        // handler's return-address checks see a plausible in-DLL call site.
+        for (std::uint32_t p = byf_va; p + 1 <= byf_end; ++p) {
+            if (dll_live[p] == 0xC3) {
+                kued_ret = kDllBase + p;
+                break;
             }
         }
 
