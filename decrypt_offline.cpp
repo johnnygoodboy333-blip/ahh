@@ -1111,6 +1111,10 @@ static bool hook_unmapped_cb(uc_engine* uc, uc_mem_type type, std::uint64_t addr
 }
 
 static std::uint64_t g_veh_trace_base = 0;
+static bool g_veh_full_trace = false;
+static void hook_veh_full_cb(uc_engine*, std::uint64_t addr, std::uint32_t, void*) {
+    std::cout << "[VEH-INSN] 0x" << std::hex << (addr - g_veh_trace_base) << std::dec << "\n";
+}
 static void hook_veh_branch_cb(uc_engine* uc, std::uint64_t addr, std::uint32_t, void*) {
     std::uint64_t rbx = 0, rbp = 0, rax = 0, rcx = 0, r8 = 0;
     uc_reg_read(uc, UC_X86_REG_RBX, &rbx);
@@ -3975,6 +3979,13 @@ int main(int argc, char* argv[]) {
                     0x2baU, 0x2c0U, 0x2fbU, 0x390U, 0x5ddU
                 };
                 g_veh_trace_base = cur;
+                if (g_veh_full_trace) {
+                    uc_hook h = 0;
+                    uc_hook_add(uc, &h, UC_HOOK_CODE,
+                                reinterpret_cast<void*>(hook_veh_full_cb), nullptr,
+                                cur, cur + 0x3ff);
+                    veh_hooks.push_back(h);
+                }
                 for (std::uint32_t off : kBranchOffs) {
                     uc_hook h = 0;
                     uc_hook_add(uc, &h, UC_HOOK_CODE,
@@ -4118,8 +4129,10 @@ int main(int argc, char* argv[]) {
                         for (std::uint32_t np : kParams) {
                             std::cout << "[VEH-TRY] code=0x" << std::hex << code
                                       << " np=" << std::dec << np << "\n";
+                            g_veh_full_trace = (code == 0xE06D7363U && np == 0U);
                             run_kued_va(cand, kExeBase + probe_rva, 0, 8ULL, ~0ULL - 1ULL,
                                         true, code, np);
+                            g_veh_full_trace = false;
                             if (page_changed()) { ok = true; break; }
                             std::memcpy(decrypted_text.data() + (probe_rva - text_rva),
                                         orig_probe, sizeof(orig_probe));
