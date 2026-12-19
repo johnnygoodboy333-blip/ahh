@@ -1112,10 +1112,6 @@ static bool hook_unmapped_cb(uc_engine* uc, uc_mem_type type, std::uint64_t addr
 
 static void hook_kued_write_cb(uc_engine* uc, uc_mem_type, std::uint64_t addr, int size, std::int64_t value, void* ud) {
     auto* st = reinterpret_cast<EmuState*>(ud);
-    if (!st->quiet) {
-        std::cout << "[KUED PATCH] addr=0x" << std::hex << addr << " size=" << std::dec << size
-                  << " val=0x" << std::hex << static_cast<std::uint64_t>(value) << std::dec << "\n";
-    }
     // Hyperion redirects exception dispatch by writing a handler VA somewhere in
     // ntdll. Watch the whole ntdll mapping, not just the exported KiUserExceptionDispatcher.
     std::uint64_t tgt = 0;
