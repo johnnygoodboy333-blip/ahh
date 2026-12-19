@@ -196,19 +196,12 @@ jobs:
           if ("${{ inputs.no_int3 }}" -eq "true") {
             $argsList += "--no-int3"
           }
-          $diagnostics = Join-Path $env:RUNNER_TEMP "decryptor-diagnostics.txt"
-          Start-Transcript -Path $diagnostics -Force | Out-Null
-          $decryptExitCode = 0
           Push-Location out
           try {
             & .\decrypt_offline_ci.exe @argsList
-            $decryptExitCode = $LASTEXITCODE
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Pop-Location
-            Stop-Transcript | Out-Null
-          }
-          if ($decryptExitCode -ne 0) {
-            throw "Offline decryptor failed with exit code $decryptExitCode. See uploaded diagnostics artifact."
           }
           $src = Join-Path $PWD "out\RobloxPlayerBeta.exe.offline_decrypted.exe"
           if (-not (Test-Path $src)) { throw "Decrypted output not found: $src" }
@@ -222,15 +215,6 @@ jobs:
           $sha = (Get-FileHash -Path $dst -Algorithm SHA256).Hash.ToLower()
           "$sha  $dstName" | Set-Content -Path (Join-Path $relDir "SHA256SUMS.txt") -Encoding ascii
           Write-Host "Ready for release: $dstName (sha256=$sha)"
-
-      - name: Upload failure diagnostics
-        if: always() && steps.ver.outputs.already_released != 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: decryptor-diagnostics-${{ github.run_id }}
-          path: ${{ runner.temp }}\decryptor-diagnostics.txt
-          if-no-files-found: ignore
-          retention-days: 7
 
       - name: Publish GitHub Release
         if: steps.ver.outputs.already_released != 'true'
