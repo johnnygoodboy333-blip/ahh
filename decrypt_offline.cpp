@@ -4106,6 +4106,8 @@ int main(int argc, char* argv[]) {
                     bool ok = false;
                     for (std::uint32_t code : kCodes) {
                         for (std::uint32_t np : kParams) {
+                            std::cout << "[VEH-TRY] code=0x" << std::hex << code
+                                      << " np=" << std::dec << np << "\n";
                             run_kued_va(cand, kExeBase + probe_rva, 0, 8ULL, ~0ULL - 1ULL,
                                         true, code, np);
                             if (page_changed()) { ok = true; break; }
