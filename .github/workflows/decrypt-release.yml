@@ -100,10 +100,10 @@ jobs:
               elif channel == "future" and future_hash:
                   target_kind, target_hash, target_build = "future", future_hash, future_build
               else:
-                  # Only decrypt builds that are actually live. The offline emulator
-                  # cannot handle the unreleased future build yet, and that version
-                  # will be picked up automatically once it ships.
-                  target_kind, target_hash, target_build = "live", live_hash, live_build
+                  if future_hash and (not live_hash or ver_tuple(future_build) >= ver_tuple(live_build)):
+                      target_kind, target_hash, target_build = "future", future_hash, future_build
+                  else:
+                      target_kind, target_hash, target_build = "live", live_hash, live_build
 
           if not target_hash:
               raise RuntimeError("Failed to resolve target WindowsPlayer version hash")
@@ -188,8 +188,6 @@ jobs:
       - name: Run Offline Decryption
         if: steps.ver.outputs.already_released != 'true'
         shell: pwsh
-        env:
-          RBLX_KUED_VERBOSE: '1'
         run: |
           $hash = "${{ steps.ver.outputs.version_hash }}"
           $argsList = @()
