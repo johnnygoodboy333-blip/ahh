@@ -4156,32 +4156,36 @@ int main(int argc, char* argv[]) {
                 break;
             }
         }
-        if (byf_va != 0) {
-            for (std::uint32_t pos = byf_va + 10; pos + 3 <= byf_end; ++pos) {
-                const bool is_sub_rsp_rax =
-                    (dll_pe.image[pos] == 0x48 && dll_pe.image[pos + 1] == 0x29 && dll_pe.image[pos + 2] == 0xC4) ||
-                    (dll_pe.image[pos] == 0x48 && dll_pe.image[pos + 1] == 0x2B && dll_pe.image[pos + 2] == 0xE0);
-                if (is_sub_rsp_rax &&
-                    dll_pe.image[pos - 10] == 0xB8 && dll_pe.image[pos - 5] == 0xE8) {
-                    std::uint32_t fn = pos - 10;
-                    while (fn > byf_va) {
-                        if (fn >= byf_va + 2 && dll_pe.image[fn - 2] == 0x41 &&
-                            dll_pe.image[fn - 1] >= 0x50 && dll_pe.image[fn - 1] <= 0x57) {
-                            fn -= 2;
-                        } else if (dll_pe.image[fn - 1] >= 0x50 && dll_pe.image[fn - 1] <= 0x57) {
-                            fn -= 1;
-                        } else if (fn >= byf_va + 5 &&
-                                   (dll_pe.image[fn - 5] == 0x48 || dll_pe.image[fn - 5] == 0x4C) &&
-                                   dll_pe.image[fn - 4] == 0x89 &&
-                                   (dll_pe.image[fn - 3] & 0xC7) == 0x44 &&
-                                   dll_pe.image[fn - 2] == 0x24) {
-                            fn -= 5;
-                        } else {
-                            break;
-                        }
+        // Scan the live, Hyperion-unpacked DLL image, not the on-disk .byfron bytes.
+        // The handler is often unpacked outside its original section on newer builds.
+        std::vector<std::uint8_t> dll_live(dll_pe.size_of_image, 0);
+        uc_mem_read(uc, kDllBase, dll_live.data(), dll_live.size());
+        const std::uint32_t live_lo = 0x1000;
+        const std::uint32_t live_hi = static_cast<std::uint32_t>(dll_live.size());
+        for (std::uint32_t pos = live_lo + 10; pos + 3 <= live_hi; ++pos) {
+            const bool is_sub_rsp_rax =
+                (dll_live[pos] == 0x48 && dll_live[pos + 1] == 0x29 && dll_live[pos + 2] == 0xC4) ||
+                (dll_live[pos] == 0x48 && dll_live[pos + 1] == 0x2B && dll_live[pos + 2] == 0xE0);
+            if (is_sub_rsp_rax &&
+                dll_live[pos - 10] == 0xB8 && dll_live[pos - 5] == 0xE8) {
+                std::uint32_t fn = pos - 10;
+                while (fn > live_lo) {
+                    if (fn >= live_lo + 2 && dll_live[fn - 2] == 0x41 &&
+                        dll_live[fn - 1] >= 0x50 && dll_live[fn - 1] <= 0x57) {
+                        fn -= 2;
+                    } else if (dll_live[fn - 1] >= 0x50 && dll_live[fn - 1] <= 0x57) {
+                        fn -= 1;
+                    } else if (fn >= live_lo + 5 &&
+                               (dll_live[fn - 5] == 0x48 || dll_live[fn - 5] == 0x4C) &&
+                               dll_live[fn - 4] == 0x89 &&
+                               (dll_live[fn - 3] & 0xC7) == 0x44 &&
+                               dll_live[fn - 2] == 0x24) {
+                        fn -= 5;
+                    } else {
+                        break;
                     }
-                    kued_cands.push_back(fn);
                 }
+                kued_cands.push_back(fn);
             }
         }
 
@@ -4189,11 +4193,11 @@ int main(int argc, char* argv[]) {
         // when they execute, matching decrypt_rbx.py's emulation environment.
         static constexpr std::uint8_t kPscPat[6] = {0x41, 0xF6, 0xC3, 0x01, 0x0F, 0x84};
         static constexpr std::uint8_t kGsPat[3] = {0x65, 0x48, 0x8B};
-        for (std::uint32_t pos = byf_va; pos + 6 <= byf_end; ++pos) {
-            if (std::memcmp(dll_pe.image.data() + pos, kPscPat, sizeof(kPscPat)) != 0) continue;
-            const std::uint32_t look_end = std::min<std::uint32_t>(byf_end, pos + 0x60);
+        for (std::uint32_t pos = live_lo; pos + 6 <= live_hi; ++pos) {
+            if (std::memcmp(dll_live.data() + pos, kPscPat, sizeof(kPscPat)) != 0) continue;
+            const std::uint32_t look_end = std::min<std::uint32_t>(live_hi, pos + 0x60);
             for (std::uint32_t q = pos; q + 3 <= look_end; ++q) {
-                if (std::memcmp(dll_pe.image.data() + q, kGsPat, sizeof(kGsPat)) == 0) {
+                if (std::memcmp(dll_live.data() + q, kGsPat, sizeof(kGsPat)) == 0) {
                     st.psc_rvas.push_back(pos);
                     break;
                 }
