@@ -3980,7 +3980,8 @@ int main(int argc, char* argv[]) {
                     &dt, 1, 0);
 
         auto run_kued_va = [&](std::uint32_t kued_rva, std::uint64_t fault_va, std::uint64_t ret_site,
-                               std::uint64_t ex_info0 = 8ULL, std::uint64_t ex_info1 = 0ULL) {
+                               std::uint64_t ex_info0 = 8ULL, std::uint64_t ex_info1 = 0ULL,
+                               bool veh_mode = false) {
             if (!dt.orig_pages.empty()) {
                 for (const auto& kv : dt.orig_pages) {
                     uc_mem_write(uc, kv.first, kv.second.data(), 0x1000);
@@ -4008,7 +4009,15 @@ int main(int argc, char* argv[]) {
             const std::uint64_t eflags = 0x202;
             uc_reg_write(uc, UC_X86_REG_EFLAGS, &eflags);
             const std::uint64_t rsp_k = ravasp - 8;
-            const std::uint64_t rcx_k = ravasp + 0x4F0;
+            std::uint64_t rcx_k = ravasp + 0x4F0;
+            if (veh_mode) {
+                // VEH callbacks take PEXCEPTION_POINTERS: { ExceptionRecord, ContextRecord }.
+                const std::uint64_t exc_rec = ravasp + 0x4F0;
+                const std::uint64_t ctx_rec = ravasp;
+                uc_mem_write(uc, ravasp + 0x600, &exc_rec, 8);
+                uc_mem_write(uc, ravasp + 0x608, &ctx_rec, 8);
+                rcx_k = ravasp + 0x600;
+            }
             const std::uint64_t rdx_k = ravasp;
             uc_reg_write(uc, UC_X86_REG_RSP, &rsp_k);
             uc_reg_write(uc, UC_X86_REG_RCX, &rcx_k);
@@ -4049,8 +4058,9 @@ int main(int argc, char* argv[]) {
         // The vectored exception handler registered during Hyperion init is the
         // real decryption entry point on builds that no longer patch ntdll.
         std::vector<std::uint32_t> kued_cands = st.dyn_kued_rvas;
+        std::uint32_t veh_rva = 0;
         if (st.veh_handler >= kDllBase && st.veh_handler < kDllBase + dll_pe.size_of_image) {
-            const std::uint32_t veh_rva = static_cast<std::uint32_t>(st.veh_handler - kDllBase);
+            veh_rva = static_cast<std::uint32_t>(st.veh_handler - kDllBase);
             kued_cands.insert(kued_cands.begin(), veh_rva);
             std::cout << "[+] Registered VEH handler: dll+0x" << std::hex << veh_rva << std::dec << "\n";
         }
@@ -4118,7 +4128,11 @@ int main(int argc, char* argv[]) {
             std::uint8_t orig_probe[0x1000]{};
             std::memcpy(orig_probe, decrypted_text.data() + (probe_rva - text_rva), sizeof(orig_probe));
             for (std::uint32_t cand : kued_cands) {
-                run_kued(cand, probe_rva);
+                if (veh_rva != 0 && cand == veh_rva) {
+                    run_kued_va(cand, kExeBase + probe_rva, 0, 8ULL, ~0ULL - 1ULL, true);
+                } else {
+                    run_kued(cand, probe_rva);
+                }
                 if (std::memcmp(orig_probe, decrypted_text.data() + (probe_rva - text_rva), sizeof(orig_probe)) != 0) {
                     kued_rva = cand;
                     break;
