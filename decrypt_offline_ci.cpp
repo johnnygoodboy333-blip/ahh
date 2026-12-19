@@ -4046,8 +4046,14 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // Handler RVAs observed as ntdll writes during emulation take priority.
+        // The vectored exception handler registered during Hyperion init is the
+        // real decryption entry point on builds that no longer patch ntdll.
         std::vector<std::uint32_t> kued_cands = st.dyn_kued_rvas;
+        if (st.veh_handler >= kDllBase && st.veh_handler < kDllBase + dll_pe.size_of_image) {
+            const std::uint32_t veh_rva = static_cast<std::uint32_t>(st.veh_handler - kDllBase);
+            kued_cands.insert(kued_cands.begin(), veh_rva);
+            std::cout << "[+] Registered VEH handler: dll+0x" << std::hex << veh_rva << std::dec << "\n";
+        }
         // Auto-resolve KuedHandler RVA from .byfron __chkstk prologues
         if (st.kued_target >= kDllBase && st.kued_target < kDllBase + dll_pe.size_of_image) {
             kued_cands.push_back(static_cast<std::uint32_t>(st.kued_target - kDllBase));
