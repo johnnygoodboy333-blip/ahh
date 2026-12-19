@@ -205,6 +205,7 @@ struct EmuState {
     std::uint32_t out_text_rva = 0;
     std::uint32_t out_text_end = 0;
     std::unordered_map<std::uint64_t, std::pair<std::string, std::string>> va_to_export;
+    std::unordered_set<std::uint64_t> mapped_stubs;
 };
 
 static std::uint32_t find_aob_rva(const std::vector<std::uint8_t>& img, std::initializer_list<int> pat) {
@@ -1083,7 +1084,24 @@ static void hook_stub_cb(uc_engine* uc, std::uint64_t addr, std::uint32_t, void*
 
 static bool hook_unmapped_cb(uc_engine* uc, uc_mem_type type, std::uint64_t addr, int, std::int64_t, void* ud) {
     auto* st = reinterpret_cast<EmuState*>(ud);
-    if (st && st->quiet) return false;
+    // Hyperion touches pages that are absent from the fake process on some host
+    // ntdll builds. Map a zero page on demand (RET-filled for fetch) so the handler
+    // can finish instead of aborting the whole emulation on the first stray read.
+    if (st) {
+        const std::uint64_t page = addr & ~0xFFFULL;
+        if (st->mapped_stubs.insert(page).second &&
+            uc_mem_map(uc, page, 0x1000, UC_PROT_ALL) == UC_ERR_OK &&
+            type == UC_MEM_FETCH_UNMAPPED) {
+            std::uint8_t rets[0x1000];
+            std::memset(rets, 0xC3, sizeof(rets));
+            uc_mem_write(uc, page, rets, sizeof(rets));
+        }
+        if (!st->quiet) {
+            std::cout << "[UNMAPPED] auto-mapped page 0x" << std::hex << page
+                      << " (type=" << std::dec << type << ")\n";
+        }
+        return true;
+    }
     std::uint64_t rip = 0, rsp = 0, ret = 0;
     uc_reg_read(uc, UC_X86_REG_RIP, &rip);
     uc_reg_read(uc, UC_X86_REG_RSP, &rsp);
