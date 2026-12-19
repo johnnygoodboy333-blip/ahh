@@ -1119,6 +1119,12 @@ static void hook_veh_branch_cb(uc_engine* uc, std::uint64_t addr, std::uint32_t,
     uc_reg_read(uc, UC_X86_REG_RCX, &rcx);
     uc_reg_read(uc, UC_X86_REG_R8, &r8);
     const std::uint64_t off = addr - g_veh_trace_base;
+    if (off == 0x0deULL && r8 != 0) {
+        // NumberParameters shares the 8-byte key slot. Force the <4 branch so
+        // the handler keeps going; the key check is calibrated later at 0x2ba.
+        std::uint32_t zero = 0;
+        uc_mem_write(uc, r8 + 0x18, &zero, 4);
+    }
     if (off == 0x2baULL && r8 != 0) {
         std::uint64_t expected = 0;
         uc_mem_read(uc, r8 + 0x10, &expected, 8);
@@ -3972,7 +3978,7 @@ int main(int argc, char* argv[]) {
             std::vector<uc_hook> veh_hooks;
             if (veh_mode) {
                 static constexpr std::uint32_t kBranchOffs[] = {
-                    0x0d1U, 0x0daU, 0x0e9U, 0x11fU, 0x13eU, 0x1beU,
+                    0x0d1U, 0x0daU, 0x0deU, 0x0e9U, 0x11fU, 0x13eU, 0x1beU,
                     0x2baU, 0x2c0U, 0x2fbU, 0x390U, 0x5ddU
                 };
                 g_veh_trace_base = cur;
