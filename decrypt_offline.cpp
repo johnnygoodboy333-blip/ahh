@@ -3964,7 +3964,7 @@ int main(int argc, char* argv[]) {
             uc_mem_write(uc, ravasp + 0x4F0 + 0xA0, frame, sizeof(frame));
             if (ret_site != 0) uc_mem_write(uc, kStackBase + 0x90000ULL, &ret_site, 8);
             uc_mem_write(uc, ravasp - 8, &kRetStop, 8);
-            const std::uint64_t eflags = 0x202;
+            const std::uint64_t eflags = veh_mode ? 0x302ULL : 0x202ULL;
             uc_reg_write(uc, UC_X86_REG_EFLAGS, &eflags);
             const std::uint64_t rsp_k = ravasp - 8;
             std::uint64_t rcx_k = ravasp + 0x4F0;
