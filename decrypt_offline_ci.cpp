@@ -4149,7 +4149,10 @@ int main(int argc, char* argv[]) {
                     // exception shapes until one actually decrypts the page.
                     static constexpr std::uint32_t kCodes[] = {
                         0xC0000005U, 0x80000004U, 0x40000006U, 0xC0000006U,
-                        0x80000003U, 0xC000008EU, 0x00000000U
+                        0x80000003U, 0xC000008EU, 0x00000000U,
+                        // Codes synthesized by the handler's own arithmetic (from its
+                        // unpacked bytes): 0x95963cb0+0x4ad736b3 and 0xed4ad5f1*0x5e442563.
+                        0xE06D7363U, 0xE6E09133U, 0x830D0F57U, 0x0C90566EU
                     };
                     static constexpr std::uint32_t kParams[] = {0U, 1U, 2U, 4U, 6U, 8U, 15U};
                     bool ok = false;
