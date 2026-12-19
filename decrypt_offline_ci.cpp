@@ -1111,6 +1111,7 @@ static bool hook_unmapped_cb(uc_engine* uc, uc_mem_type type, std::uint64_t addr
 }
 
 static std::uint64_t g_veh_trace_base = 0;
+static std::uint64_t g_veh_fault_va = 0;
 static bool g_veh_full_trace = false;
 static void hook_veh_full_cb(uc_engine*, std::uint64_t addr, std::uint32_t, void*) {
     std::cout << "[VEH-INSN] 0x" << std::hex << (addr - g_veh_trace_base) << std::dec << "\n";
@@ -1124,6 +1125,12 @@ static void hook_veh_branch_cb(uc_engine* uc, std::uint64_t addr, std::uint32_t,
     uc_reg_read(uc, UC_X86_REG_R8, &r8);
     uc_reg_read(uc, UC_X86_REG_R9, &r9);
     const std::uint64_t off = addr - g_veh_trace_base;
+    if (off == 0x2b2ULL) {
+        // The handler's derived key came out zero (our synthetic record does not
+        // match its obfuscated byte layout). Keep it non-zero so the key check
+        // runs, then calibrate ExceptionAddress to the real fault VA.
+        uc_reg_write(uc, UC_X86_REG_RAX, &g_veh_fault_va);
+    }
     if (off == 0x2baULL && r8 != 0) {
         std::uint64_t expected = 0;
         uc_mem_read(uc, r8 + 0x10, &expected, 8);
@@ -4053,6 +4060,7 @@ int main(int argc, char* argv[]) {
             const std::uint64_t rsp_k = ravasp - 8;
             std::uint64_t rcx_k = ravasp + 0x4F0;
             if (veh_mode) {
+                g_veh_fault_va = fault_va;
                 // VEH callbacks take PEXCEPTION_POINTERS: { ExceptionRecord, ContextRecord }.
                 const std::uint64_t exc_rec = ravasp + 0x4F0;
                 const std::uint64_t ctx_rec = ravasp;
@@ -4069,7 +4077,7 @@ int main(int argc, char* argv[]) {
             if (veh_mode) {
                 static constexpr std::uint32_t kBranchOffs[] = {
                     0x0d1U, 0x0daU, 0x0deU, 0x0e9U, 0x11fU, 0x13eU, 0x1beU,
-                    0x2baU, 0x2c0U, 0x2fbU, 0x390U, 0x5ddU
+                    0x2b2U, 0x2baU, 0x2c0U, 0x2fbU, 0x390U, 0x5ddU
                 };
                 g_veh_trace_base = cur;
                 if (g_veh_full_trace) {
