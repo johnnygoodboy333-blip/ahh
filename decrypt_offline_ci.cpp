@@ -1384,7 +1384,7 @@ static void hook_syscall_cb(uc_engine* uc, void* ud) {
         if (rdx != 0) uc_mem_read(uc, rdx, &base_v, 8);
         if (r8 != 0) uc_mem_read(uc, r8, &sz_v, 8);
         if (st->secret_base != 0 && base_v >= kExeBase && base_v + 0x1000ULL <= kExeBase + st->exe_image_size &&
-            sz_v == 0x1000ULL && (r9 == 0x20 || r9 == 0x40)) {
+            sz_v >= 0x1000ULL) {
             std::uint8_t pg[0x1000];
             const std::uint64_t rva = base_v - kExeBase;
             if (uc_mem_read(uc, st->secret_base + rva, pg, sizeof(pg)) == UC_ERR_OK) {
