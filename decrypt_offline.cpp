@@ -3890,7 +3890,8 @@ int main(int argc, char* argv[]) {
 
         auto run_kued_va = [&](std::uint32_t kued_rva, std::uint64_t fault_va, std::uint64_t ret_site,
                                std::uint64_t ex_info0 = 8ULL, std::uint64_t ex_info1 = 0ULL,
-                               bool veh_mode = false) {
+                               bool veh_mode = false, std::uint32_t ex_code = 0xC0000005U,
+                               std::uint32_t n_params = 2U) {
             if (!dt.orig_pages.empty()) {
                 for (const auto& kv : dt.orig_pages) {
                     uc_mem_write(uc, kv.first, kv.second.data(), 0x1000);
@@ -3907,6 +3908,8 @@ int main(int argc, char* argv[]) {
             *reinterpret_cast<std::uint64_t*>(a2.data() + 0xF8) = fault_va;
             uc_mem_write(uc, ravasp, a2.data(), a2.size());
             uc_mem_write(uc, ravasp + 0x4D0, stk_hdr, sizeof(stk_hdr));
+            *reinterpret_cast<std::uint32_t*>(a1.data() + 0x00) = ex_code;
+            *reinterpret_cast<std::uint32_t*>(a1.data() + 0x18) = n_params;
             *reinterpret_cast<std::uint64_t*>(a1.data() + 0x10) = fault_va;
             *reinterpret_cast<std::uint64_t*>(a1.data() + 0x20) = ex_info0;
             *reinterpret_cast<std::uint64_t*>(a1.data() + 0x28) = (ex_info1 == ~0ULL - 1ULL) ? fault_va : ex_info1;
@@ -4045,14 +4048,37 @@ int main(int argc, char* argv[]) {
             std::uint8_t orig_probe[0x1000]{};
             std::memcpy(orig_probe, decrypted_text.data() + (probe_rva - text_rva), sizeof(orig_probe));
             for (std::uint32_t cand : kued_cands) {
+                const auto page_changed = [&]() {
+                    return std::memcmp(orig_probe, decrypted_text.data() + (probe_rva - text_rva),
+                                       sizeof(orig_probe)) != 0;
+                };
                 if (veh_rva != 0 && cand == veh_rva) {
-                    run_kued_va(cand, kExeBase + probe_rva, 0, 8ULL, ~0ULL - 1ULL, true);
+                    // VEH handlers validate ExceptionRecord metadata. Hyperion has used
+                    // different codes/parameter counts across builds, so try the common
+                    // exception shapes until one actually decrypts the page.
+                    static constexpr std::uint32_t kCodes[] = {
+                        0xC0000005U, 0x80000004U, 0x40000006U, 0xC0000006U,
+                        0x80000003U, 0xC000008EU, 0x00000000U
+                    };
+                    static constexpr std::uint32_t kParams[] = {0U, 1U, 2U, 4U, 6U, 8U, 15U};
+                    bool ok = false;
+                    for (std::uint32_t code : kCodes) {
+                        for (std::uint32_t np : kParams) {
+                            run_kued_va(cand, kExeBase + probe_rva, 0, 8ULL, ~0ULL - 1ULL,
+                                        true, code, np);
+                            if (page_changed()) { ok = true; break; }
+                            std::memcpy(decrypted_text.data() + (probe_rva - text_rva),
+                                        orig_probe, sizeof(orig_probe));
+                        }
+                        if (ok) break;
+                    }
+                    if (ok) { kued_rva = cand; break; }
                 } else {
                     run_kued(cand, probe_rva);
-                }
-                if (std::memcmp(orig_probe, decrypted_text.data() + (probe_rva - text_rva), sizeof(orig_probe)) != 0) {
-                    kued_rva = cand;
-                    break;
+                    if (page_changed()) {
+                        kued_rva = cand;
+                        break;
+                    }
                 }
             }
             if (kued_rva != 0) break;
