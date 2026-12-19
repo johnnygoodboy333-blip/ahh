@@ -1111,8 +1111,15 @@ static bool hook_unmapped_cb(uc_engine* uc, uc_mem_type type, std::uint64_t addr
 }
 
 static std::uint64_t g_veh_trace_base = 0;
-static void hook_veh_branch_cb(uc_engine*, std::uint64_t addr, std::uint32_t, void*) {
-    std::cout << "[VEH-BRANCH] off=0x" << std::hex << (addr - g_veh_trace_base) << std::dec << "\n";
+static void hook_veh_branch_cb(uc_engine* uc, std::uint64_t addr, std::uint32_t, void*) {
+    std::uint64_t rbx = 0, rbp = 0, rax = 0, rcx = 0;
+    uc_reg_read(uc, UC_X86_REG_RBX, &rbx);
+    uc_reg_read(uc, UC_X86_REG_RBP, &rbp);
+    uc_reg_read(uc, UC_X86_REG_RAX, &rax);
+    uc_reg_read(uc, UC_X86_REG_RCX, &rcx);
+    std::cout << "[VEH-BRANCH] off=0x" << std::hex << (addr - g_veh_trace_base)
+              << " rbx=0x" << rbx << " rbp=0x" << rbp
+              << " rax=0x" << rax << " rcx=0x" << rcx << std::dec << "\n";
 }
 
 static void hook_kued_write_cb(uc_engine* uc, uc_mem_type, std::uint64_t addr, int size, std::int64_t value, void* ud) {
@@ -4045,7 +4052,8 @@ int main(int argc, char* argv[]) {
             std::vector<uc_hook> veh_hooks;
             if (veh_mode) {
                 static constexpr std::uint32_t kBranchOffs[] = {
-                    0x0e9U, 0x13eU, 0x1beU, 0x2c0U, 0x2fbU, 0x390U, 0x5ddU
+                    0x0d1U, 0x0daU, 0x0e9U, 0x11fU, 0x13eU, 0x1beU,
+                    0x2baU, 0x2c0U, 0x2fbU, 0x390U, 0x5ddU
                 };
                 g_veh_trace_base = cur;
                 for (std::uint32_t off : kBranchOffs) {
