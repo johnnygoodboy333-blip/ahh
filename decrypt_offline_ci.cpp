@@ -1119,12 +1119,6 @@ static void hook_veh_branch_cb(uc_engine* uc, std::uint64_t addr, std::uint32_t,
     uc_reg_read(uc, UC_X86_REG_RCX, &rcx);
     uc_reg_read(uc, UC_X86_REG_R8, &r8);
     const std::uint64_t off = addr - g_veh_trace_base;
-    if (off == 0x0deULL && r8 != 0) {
-        // NumberParameters shares the 8-byte key slot. Force the <4 branch so
-        // the handler keeps going; the key check is calibrated later at 0x2ba.
-        std::uint32_t zero = 0;
-        uc_mem_write(uc, r8 + 0x18, &zero, 4);
-    }
     if (off == 0x2baULL && r8 != 0) {
         std::uint64_t expected = 0;
         uc_mem_read(uc, r8 + 0x10, &expected, 8);
@@ -4034,11 +4028,10 @@ int main(int argc, char* argv[]) {
                 // The VEH handler reassembles bytes 0x18..0x1f after ror(byte,1)
                 // and compares the result with ExceptionAddress (+0x10). Encode
                 // the fault VA the same way so the check passes on any build.
-                std::uint8_t key[8];
-                for (int i = 0; i < 8; ++i) {
-                    const std::uint8_t b = static_cast<std::uint8_t>(fault_va >> (8 * i));
-                    key[i] = static_cast<std::uint8_t>((b << 1) | (b >> 7));
-                }
+                // Keep NumberParameters (<4) while giving the derived key a non-zero
+                // value; 0x2ba then calibrates ExceptionAddress to what the handler
+                // computes, so no per-version byte-rotation knowledge is needed.
+                std::uint8_t key[8] = {1, 0, 0, 0, 0, 0, 0, 0};
                 std::memcpy(a1.data() + 0x18, key, sizeof(key));
             }
             *reinterpret_cast<std::uint64_t*>(a1.data() + 0x10) = fault_va;
