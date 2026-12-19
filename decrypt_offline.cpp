@@ -1112,12 +1112,23 @@ static bool hook_unmapped_cb(uc_engine* uc, uc_mem_type type, std::uint64_t addr
 
 static std::uint64_t g_veh_trace_base = 0;
 static void hook_veh_branch_cb(uc_engine* uc, std::uint64_t addr, std::uint32_t, void*) {
-    std::uint64_t rbx = 0, rbp = 0, rax = 0, rcx = 0;
+    std::uint64_t rbx = 0, rbp = 0, rax = 0, rcx = 0, r8 = 0;
     uc_reg_read(uc, UC_X86_REG_RBX, &rbx);
     uc_reg_read(uc, UC_X86_REG_RBP, &rbp);
     uc_reg_read(uc, UC_X86_REG_RAX, &rax);
     uc_reg_read(uc, UC_X86_REG_RCX, &rcx);
-    std::cout << "[VEH-BRANCH] off=0x" << std::hex << (addr - g_veh_trace_base)
+    uc_reg_read(uc, UC_X86_REG_R8, &r8);
+    const std::uint64_t off = addr - g_veh_trace_base;
+    if (off == 0x2baULL && r8 != 0) {
+        std::uint64_t expected = 0;
+        uc_mem_read(uc, r8 + 0x10, &expected, 8);
+        std::cout << "[VEH-KEY] derived=0x" << std::hex << rax
+                  << " expected=0x" << expected << std::dec << "\n";
+        // Self-calibrate: make the handler's own derived value the ExceptionAddress
+        // instead of guessing its byte rotation. No live dump needed.
+        uc_mem_write(uc, r8 + 0x10, &rax, 8);
+    }
+    std::cout << "[VEH-BRANCH] off=0x" << std::hex << off
               << " rbx=0x" << rbx << " rbp=0x" << rbp
               << " rax=0x" << rax << " rcx=0x" << rcx << std::dec << "\n";
 }
