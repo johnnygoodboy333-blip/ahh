@@ -1110,6 +1110,11 @@ static bool hook_unmapped_cb(uc_engine* uc, uc_mem_type type, std::uint64_t addr
     return false;
 }
 
+static std::uint64_t g_veh_trace_base = 0;
+static void hook_veh_branch_cb(uc_engine*, std::uint64_t addr, std::uint32_t, void*) {
+    std::cout << "[VEH-BRANCH] off=0x" << std::hex << (addr - g_veh_trace_base) << std::dec << "\n";
+}
+
 static void hook_kued_write_cb(uc_engine* uc, uc_mem_type, std::uint64_t addr, int size, std::int64_t value, void* ud) {
     auto* st = reinterpret_cast<EmuState*>(ud);
     // Hyperion redirects exception dispatch by writing a handler VA somewhere in
@@ -3946,6 +3951,20 @@ int main(int argc, char* argv[]) {
             uc_reg_write(uc, UC_X86_REG_RCX, &rcx_k);
             uc_reg_write(uc, UC_X86_REG_RDX, &rdx_k);
             std::uint64_t cur = kDllBase + kued_rva;
+            std::vector<uc_hook> veh_hooks;
+            if (veh_mode) {
+                static constexpr std::uint32_t kBranchOffs[] = {
+                    0x0e9U, 0x13eU, 0x1beU, 0x2c0U, 0x2fbU, 0x390U, 0x5ddU
+                };
+                g_veh_trace_base = cur;
+                for (std::uint32_t off : kBranchOffs) {
+                    uc_hook h = 0;
+                    uc_hook_add(uc, &h, UC_HOOK_CODE,
+                                reinterpret_cast<void*>(hook_veh_branch_cb), nullptr,
+                                cur + off, cur + off);
+                    veh_hooks.push_back(h);
+                }
+            }
             for (int step = 0; step < 64; ++step) {
                 st.resume_rip = 0;
                 uc_err err = uc_emu_start(uc, cur, kRetStop, 300000000ULL, 2000000);
@@ -3956,6 +3975,7 @@ int main(int argc, char* argv[]) {
                 (void)err;
                 break;
             }
+            for (uc_hook h : veh_hooks) uc_hook_del(uc, h);
         };
         auto run_kued = [&](std::uint32_t kued_rva, std::uint32_t rva) {
             run_kued_va(kued_rva, kExeBase + rva, 0, 8ULL, ~0ULL - 1ULL);
