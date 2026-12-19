@@ -20,6 +20,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -204,6 +205,7 @@ struct EmuState {
     std::uint32_t out_text_rva = 0;
     std::uint32_t out_text_end = 0;
     std::unordered_map<std::uint64_t, std::pair<std::string, std::string>> va_to_export;
+    std::vector<std::uint32_t> dyn_kued_rvas;
 };
 
 static std::uint32_t find_aob_rva(const std::vector<std::uint8_t>& img, std::initializer_list<int> pat) {
@@ -1110,16 +1112,37 @@ static bool hook_unmapped_cb(uc_engine* uc, uc_mem_type type, std::uint64_t addr
 
 static void hook_kued_write_cb(uc_engine* uc, uc_mem_type, std::uint64_t addr, int size, std::int64_t value, void* ud) {
     auto* st = reinterpret_cast<EmuState*>(ud);
-    std::cout << "[KUED PATCH] addr=0x" << std::hex << addr << " size=" << std::dec << size
-              << " val=0x" << std::hex << value << std::dec << "\n";
-    // Check if jmp [rip+0] or mov rax, imm64; jmp rax was written at ntdll_kued_va
+    if (!st->quiet) {
+        std::cout << "[KUED PATCH] addr=0x" << std::hex << addr << " size=" << std::dec << size
+                  << " val=0x" << std::hex << static_cast<std::uint64_t>(value) << std::dec << "\n";
+    }
+    // Hyperion redirects exception dispatch by writing a handler VA somewhere in
+    // ntdll. Watch the whole ntdll mapping, not just the exported KiUserExceptionDispatcher.
+    std::uint64_t tgt = 0;
+    if (size == 8) {
+        tgt = static_cast<std::uint64_t>(value);
+    } else if (size == 4) {
+        tgt = static_cast<std::uint32_t>(value);
+    }
+    if (tgt >= kDllBase && tgt < kDllBase + 0x2000000ULL) {
+        const std::uint32_t rva = static_cast<std::uint32_t>(tgt - kDllBase);
+        if (st->kued_target == 0) st->kued_target = tgt;
+        if (std::find(st->dyn_kued_rvas.begin(), st->dyn_kued_rvas.end(), rva) == st->dyn_kued_rvas.end()) {
+            st->dyn_kued_rvas.push_back(rva);
+        }
+        std::cout << "[+] Dynamic handler candidate at ntdll+0x" << std::hex << (addr - kNtdllBase)
+                  << " -> dll+0x" << rva << std::dec << "\n";
+    }
+    // Also decode the classic FF 25 jump written at KiUserExceptionDispatcher.
     std::uint8_t b[16]{};
-    uc_mem_read(uc, st->ntdll_kued_va, b, 16);
-    if (b[0] == 0xFF && b[1] == 0x25) {
-        std::uint64_t tgt = 0;
+    if (st->ntdll_kued_va != 0 && uc_mem_read(uc, st->ntdll_kued_va, b, sizeof(b)) == UC_ERR_OK &&
+        b[0] == 0xFF && b[1] == 0x25) {
         std::memcpy(&tgt, b + 6, 8);
-        st->kued_target = tgt;
-        std::cout << "[+] KuedHandler target = 0x" << std::hex << tgt << " (dll+0x" << (tgt - kDllBase) << std::dec << ")\n";
+        if (tgt >= kDllBase && tgt < kDllBase + 0x2000000ULL && st->kued_target == 0) {
+            st->kued_target = tgt;
+            std::cout << "[+] KuedHandler target = 0x" << std::hex << tgt
+                      << " (dll+0x" << (tgt - kDllBase) << std::dec << ")\n";
+        }
     }
 }
 
@@ -3779,7 +3802,8 @@ int main(int argc, char* argv[]) {
     uc_hook_add(uc, &h8, UC_HOOK_INSN, reinterpret_cast<void*>(hook_cpuid_cb), &st, 1, 0, UC_X86_INS_CPUID);
     uc_hook_add(uc, &h2, UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED | UC_HOOK_MEM_FETCH_UNMAPPED,
                 reinterpret_cast<void*>(hook_unmapped_cb), &st, 1, 0);
-    uc_hook_add(uc, &h3, UC_HOOK_MEM_WRITE, reinterpret_cast<void*>(hook_kued_write_cb), &st, st.ntdll_kued_va, st.ntdll_kued_va + 15);
+    uc_hook_add(uc, &h3, UC_HOOK_MEM_WRITE, reinterpret_cast<void*>(hook_kued_write_cb), &st,
+                kNtdllBase, kNtdllBase + st.ntdll_image_size - 1);
     std::cout << "[*] ntdll_kued_va=0x" << std::hex << st.ntdll_kued_va << " ntdll_sz=0x" << st.ntdll_image_size << std::dec << "\n";
     uc_hook_add(uc, &h4, UC_HOOK_INSN, reinterpret_cast<void*>(hook_syscall_cb), &st, 1, 0, UC_X86_INS_SYSCALL);
 
@@ -3935,8 +3959,9 @@ int main(int argc, char* argv[]) {
             }
         }
 
+        // Handler RVAs observed as ntdll writes during emulation take priority.
+        std::vector<std::uint32_t> kued_cands = st.dyn_kued_rvas;
         // Auto-resolve KuedHandler RVA from .byfron __chkstk prologues
-        std::vector<std::uint32_t> kued_cands;
         if (st.kued_target >= kDllBase && st.kued_target < kDllBase + dll_pe.size_of_image) {
             kued_cands.push_back(static_cast<std::uint32_t>(st.kued_target - kDllBase));
         }
@@ -3968,6 +3993,16 @@ int main(int argc, char* argv[]) {
                 }
             }
         }
+
+        {
+            std::vector<std::uint32_t> uniq;
+            std::unordered_set<std::uint32_t> seen;
+            for (std::uint32_t c : kued_cands) {
+                if (c != 0 && seen.insert(c).second) uniq.push_back(c);
+            }
+            kued_cands.swap(uniq);
+        }
+        std::cout << "[*] KuedHandler candidates=" << kued_cands.size() << "\n";
 
         std::vector<std::uint8_t> decrypted_text(text_end - text_rva, 0);
         uc_mem_read(uc, kExeBase + text_rva, decrypted_text.data(), decrypted_text.size());
