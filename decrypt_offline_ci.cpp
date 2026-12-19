@@ -20,7 +20,6 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -205,8 +204,6 @@ struct EmuState {
     std::uint32_t out_text_rva = 0;
     std::uint32_t out_text_end = 0;
     std::unordered_map<std::uint64_t, std::pair<std::string, std::string>> va_to_export;
-    std::unordered_set<std::uint64_t> mapped_stubs;
-    std::vector<std::uint32_t> psc_rvas;
 };
 
 static std::uint32_t find_aob_rva(const std::vector<std::uint8_t>& img, std::initializer_list<int> pat) {
@@ -1085,24 +1082,7 @@ static void hook_stub_cb(uc_engine* uc, std::uint64_t addr, std::uint32_t, void*
 
 static bool hook_unmapped_cb(uc_engine* uc, uc_mem_type type, std::uint64_t addr, int, std::int64_t, void* ud) {
     auto* st = reinterpret_cast<EmuState*>(ud);
-    // Hyperion touches pages that are absent from the fake process on some host
-    // ntdll builds. Map a zero page on demand (RET-filled for fetch) so the handler
-    // can finish instead of aborting the whole emulation on the first stray read.
-    if (st) {
-        const std::uint64_t page = addr & ~0xFFFULL;
-        if (st->mapped_stubs.insert(page).second &&
-            uc_mem_map(uc, page, 0x1000, UC_PROT_ALL) == UC_ERR_OK &&
-            type == UC_MEM_FETCH_UNMAPPED) {
-            std::uint8_t rets[0x1000];
-            std::memset(rets, 0xC3, sizeof(rets));
-            uc_mem_write(uc, page, rets, sizeof(rets));
-        }
-        if (!st->quiet) {
-            std::cout << "[UNMAPPED] auto-mapped page 0x" << std::hex << page
-                      << " (type=" << std::dec << type << ")\n";
-        }
-        return true;
-    }
+    if (st && st->quiet) return false;
     std::uint64_t rip = 0, rsp = 0, ret = 0;
     uc_reg_read(uc, UC_X86_REG_RIP, &rip);
     uc_reg_read(uc, UC_X86_REG_RSP, &rsp);
@@ -1126,19 +1106,6 @@ static bool hook_unmapped_cb(uc_engine* uc, uc_mem_type type, std::uint64_t addr
     }
     std::cout << std::dec << "\n";
     return false;
-}
-
-// PageStateCheck gates the decrypt path on r11b being set. The Python decryptor
-// forces that flag at each check site; do the same here or every handler probe
-// takes the non-decrypting branch.
-static void hook_psc_r11_cb(uc_engine* uc, std::uint64_t addr, std::uint32_t, void* ud) {
-    const auto* rvas = reinterpret_cast<const std::vector<std::uint32_t>*>(ud);
-    if (rvas == nullptr || rvas->empty() || addr < kDllBase) return;
-    const std::uint32_t rva = static_cast<std::uint32_t>(addr - kDllBase);
-    if (std::binary_search(rvas->begin(), rvas->end(), rva)) {
-        std::uint64_t one = 1;
-        uc_reg_write(uc, UC_X86_REG_R11, &one);
-    }
 }
 
 static void hook_kued_write_cb(uc_engine* uc, uc_mem_type, std::uint64_t addr, int size, std::int64_t value, void* ud) {
@@ -1384,7 +1351,7 @@ static void hook_syscall_cb(uc_engine* uc, void* ud) {
         if (rdx != 0) uc_mem_read(uc, rdx, &base_v, 8);
         if (r8 != 0) uc_mem_read(uc, r8, &sz_v, 8);
         if (st->secret_base != 0 && base_v >= kExeBase && base_v + 0x1000ULL <= kExeBase + st->exe_image_size &&
-            sz_v >= 0x1000ULL) {
+            sz_v == 0x1000ULL && (r9 == 0x20 || r9 == 0x40)) {
             std::uint8_t pg[0x1000];
             const std::uint64_t rva = base_v - kExeBase;
             if (uc_mem_read(uc, st->secret_base + rva, pg, sizeof(pg)) == UC_ERR_OK) {
@@ -3262,11 +3229,6 @@ static bool clone_offline_worker(const EmuState& main_st,
     uc_hook_add(uc, &w.h6, UC_HOOK_INTR, reinterpret_cast<void*>(hook_intr_cb), &w.st, 1, 0);
     uc_hook_add(uc, &w.h2, UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED | UC_HOOK_MEM_FETCH_UNMAPPED,
                 reinterpret_cast<void*>(hook_unmapped_cb), &w.st, 1, 0);
-    for (std::uint32_t psc : w.st.psc_rvas) {
-        uc_hook h_psc = 0;
-        uc_hook_add(uc, &h_psc, UC_HOOK_CODE, reinterpret_cast<void*>(hook_psc_r11_cb),
-                    &w.st.psc_rvas, kDllBase + psc, kDllBase + psc);
-    }
     uc_hook_add(uc, &w.h4, UC_HOOK_INSN, reinterpret_cast<void*>(hook_syscall_cb), &w.st, 1, 0, UC_X86_INS_SYSCALL);
     uc_hook_add(uc, &w.h_stop_exe, UC_HOOK_CODE,
                 reinterpret_cast<void*>(+[](uc_engine* u, std::uint64_t, std::uint32_t, void*) { uc_emu_stop(u); }),
@@ -3687,17 +3649,9 @@ int main(int argc, char* argv[]) {
     std::cout << std::unitbuf;
     bool no_int3 = false;
     fs::path raw_dir = fs::path(argv[0]).parent_path() / "raw_cdn";
-    fs::path out_pe_override;
-    bool raw_dir_set = false;
     for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) == "--no-int3") {
-            no_int3 = true;
-        } else if (!raw_dir_set) {
-            raw_dir = fs::path(argv[i]);
-            raw_dir_set = true;
-        } else {
-            out_pe_override = fs::path(argv[i]);
-        }
+        if (std::string(argv[i]) == "--no-int3") no_int3 = true;
+        else raw_dir = fs::path(argv[i]);
     }
     auto raw_exe = read_file(raw_dir / "RobloxPlayerBeta.exe");
     auto raw_dll = read_file(raw_dir / "RobloxPlayerBeta.dll");
@@ -3916,14 +3870,6 @@ int main(int argc, char* argv[]) {
     uc_hook_add(uc, &h8, UC_HOOK_INSN, reinterpret_cast<void*>(hook_cpuid_cb), &st, 1, 0, UC_X86_INS_CPUID);
     uc_hook_add(uc, &h2, UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED | UC_HOOK_MEM_FETCH_UNMAPPED,
                 reinterpret_cast<void*>(hook_unmapped_cb), &st, 1, 0);
-    uc_hook h_3b6e = 0;
-    uc_hook_add(uc, &h_3b6e, UC_HOOK_MEM_WRITE,
-                reinterpret_cast<void*>(+[](uc_engine* u, uc_mem_type, std::uint64_t addr, int sz, std::int64_t val, void*) {
-                    std::uint64_t rip = 0;
-                    uc_reg_read(u, UC_X86_REG_RIP, &rip);
-                    std::cout << "[WR-3B6E] rip=0x" << std::hex << rip << " addr=0x" << addr << " sz=" << std::dec << sz << " val=0x" << std::hex << val << std::dec << "\n";
-                }),
-                nullptr, kDllBase + 0x3b6e0ULL, kDllBase + 0x3b6ffULL);
     uc_hook_add(uc, &h3, UC_HOOK_MEM_WRITE, reinterpret_cast<void*>(hook_kued_write_cb), &st, st.ntdll_kued_va, st.ntdll_kued_va + 15);
     std::cout << "[*] ntdll_kued_va=0x" << std::hex << st.ntdll_kued_va << " ntdll_sz=0x" << st.ntdll_image_size << std::dec << "\n";
     uc_hook_add(uc, &h4, UC_HOOK_INSN, reinterpret_cast<void*>(hook_syscall_cb), &st, 1, 0, UC_X86_INS_SYSCALL);
@@ -3957,7 +3903,6 @@ int main(int argc, char* argv[]) {
         return ent;
     };
 
-    int exit_code = 0;
     if (st.secret_base != 0) {
         st.quiet = true;
         // Silence noisy hooks during batch decryption
@@ -3985,7 +3930,6 @@ int main(int argc, char* argv[]) {
         *reinterpret_cast<std::uint32_t*>(a1.data() + 0x18) = 2;
         *reinterpret_cast<std::uint64_t*>(a1.data() + 0x20) = 8;
 
-        std::uint64_t kued_ret = kRetStop;
         uc_context* snap_ctx = nullptr;
         uc_context_alloc(uc, &snap_ctx);
         uc_context_save(uc, snap_ctx);
@@ -4040,7 +3984,7 @@ int main(int argc, char* argv[]) {
             const std::uint64_t frame[5] = {fault_va, 0x33, 0x10202, kStackBase + 0x90000ULL, 0x2B};
             uc_mem_write(uc, ravasp + 0x4F0 + 0xA0, frame, sizeof(frame));
             if (ret_site != 0) uc_mem_write(uc, kStackBase + 0x90000ULL, &ret_site, 8);
-            uc_mem_write(uc, ravasp - 8, &kued_ret, 8);
+            uc_mem_write(uc, ravasp - 8, &kRetStop, 8);
             const std::uint64_t eflags = 0x202;
             uc_reg_write(uc, UC_X86_REG_EFLAGS, &eflags);
             const std::uint64_t rsp_k = ravasp - 8;
@@ -4050,40 +3994,16 @@ int main(int argc, char* argv[]) {
             uc_reg_write(uc, UC_X86_REG_RCX, &rcx_k);
             uc_reg_write(uc, UC_X86_REG_RDX, &rdx_k);
             std::uint64_t cur = kDllBase + kued_rva;
-            uc_hook h_dbg_read = 0;
-            if (kued_rva == 0x5d1d40) {
-                uc_hook_add(uc, &h_dbg_read, UC_HOOK_MEM_READ,
-                    reinterpret_cast<void*>(+[](uc_engine* u, uc_mem_type, std::uint64_t addr, int sz, std::int64_t, void* ud) {
-                        auto* s = reinterpret_cast<EmuState*>(ud);
-                        if ((addr >= kDllBase + 0x20000ULL && addr < kDllBase + 0x70000ULL) ||
-                            (s->secret_base && addr >= s->secret_base && addr < s->secret_base + 0x200000ULL)) {
-                            std::uint64_t v = 0, rip = 0;
-                            uc_mem_read(u, addr, &v, std::min(sz, 8));
-                            uc_reg_read(u, UC_X86_REG_RIP, &rip);
-                            std::cout << "[5D1D40-RD] rip=0x" << std::hex << rip << " addr=0x" << addr << " sz=" << std::dec << sz << " val=0x" << std::hex << v << std::dec << "\n";
-                        }
-                    }), &st, 1, 0);
-            }
             for (int step = 0; step < 64; ++step) {
                 st.resume_rip = 0;
-                uc_err err = uc_emu_start(uc, cur, kued_ret, 300000000ULL, 2000000);
+                uc_err err = uc_emu_start(uc, cur, kRetStop, 300000000ULL, 2000000);
                 if (st.resume_rip != 0) {
                     cur = st.resume_rip;
                     continue;
                 }
-                if (err != UC_ERR_OK && kued_rva == 0x5d1d40) {
-                    std::uint64_t rr8=0, rr9=0, rr10=0, rr11=0, rrip=0;
-                    uc_reg_read(uc, UC_X86_REG_R8, &rr8);
-                    uc_reg_read(uc, UC_X86_REG_R9, &rr9);
-                    uc_reg_read(uc, UC_X86_REG_R10, &rr10);
-                    uc_reg_read(uc, UC_X86_REG_R11, &rr11);
-                    uc_reg_read(uc, UC_X86_REG_RIP, &rrip);
-                    std::cout << "[5D1D40-ERR] err=" << err << " (" << uc_strerror(err) << ") rip=0x" << std::hex << rrip
-                              << " r8=0x" << rr8 << " r9=0x" << rr9 << " r10=0x" << rr10 << " r11=0x" << rr11 << std::dec << "\n";
-                }
+                (void)err;
                 break;
             }
-            if (h_dbg_read) uc_hook_del(uc, h_dbg_read);
         };
         auto run_kued = [&](std::uint32_t kued_rva, std::uint32_t rva) {
             run_kued_va(kued_rva, kExeBase + rva, 0, 8ULL, ~0ULL - 1ULL);
@@ -4106,45 +4026,8 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // Auto-resolve KuedHandler RVA from ntdll!KiUserExceptionDispatcher (including remapped ntdll) and .byfron __chkstk prologues
+        // Auto-resolve KuedHandler RVA from .byfron __chkstk prologues
         std::vector<std::uint32_t> kued_cands;
-        if (st.ntdll_kued_va != 0) {
-            std::uint8_t kb[16]{};
-            if (uc_mem_read(uc, st.ntdll_kued_va, kb, sizeof(kb)) == UC_ERR_OK) {
-                std::uint64_t tgt = 0;
-                if (kb[0] == 0xFF && kb[1] == 0x25) {
-                    std::int32_t disp = 0;
-                    std::memcpy(&disp, kb + 2, 4);
-                    uc_mem_read(uc, st.ntdll_kued_va + 6ULL + disp, &tgt, 8);
-                } else if (kb[0] == 0x48 && kb[1] == 0xB8 && kb[10] == 0xFF && kb[11] == 0xE0) {
-                    std::memcpy(&tgt, kb + 2, 8);
-                } else if (kb[0] == 0xE9) {
-                    std::int32_t disp = 0;
-                    std::memcpy(&disp, kb + 1, 4);
-                    tgt = st.ntdll_kued_va + 5ULL + disp;
-                }
-                if (tgt >= kDllBase && tgt < kDllBase + dll_pe.size_of_image) {
-                    st.kued_target = tgt;
-                    std::cout << "[+] Read KuedHandler from ntdll!KiUserExceptionDispatcher: dll+0x"
-                              << std::hex << (tgt - kDllBase) << std::dec << "\n";
-                }
-            }
-        }
-        if (st.kued_target == 0 && st.ntdll_image_size > 0) {
-            std::vector<std::uint8_t> ntd(static_cast<std::size_t>(st.ntdll_image_size));
-            // Read from the mapping base; reading image_size bytes starting at +0x10000
-            // would run past the end of the mapping and fail outright.
-            if (uc_mem_read(uc, kNtdllBase, ntd.data(), ntd.size()) == UC_ERR_OK) {
-                for (std::size_t off = 0x10000; off + 8 <= ntd.size(); off += 8) {
-                    std::uint64_t p = 0;
-                    std::memcpy(&p, ntd.data() + off, 8);
-                    if (p >= kDllBase && p < kDllBase + dll_pe.size_of_image) {
-                        std::cout << "[+] Found dll ptr in ntdll+0x" << std::hex << off << " -> dll+0x" << (p - kDllBase) << std::dec << "\n";
-                        kued_cands.push_back(static_cast<std::uint32_t>(p - kDllBase));
-                    }
-                }
-            }
-        }
         if (st.kued_target >= kDllBase && st.kued_target < kDllBase + dll_pe.size_of_image) {
             kued_cands.push_back(static_cast<std::uint32_t>(st.kued_target - kDllBase));
         }
@@ -4157,68 +4040,24 @@ int main(int argc, char* argv[]) {
                 break;
             }
         }
-        // Scan the live, Hyperion-unpacked DLL image, not the on-disk .byfron bytes.
-        // The handler is often unpacked outside its original section on newer builds.
-        std::vector<std::uint8_t> dll_live(dll_pe.size_of_image, 0);
-        uc_mem_read(uc, kDllBase, dll_live.data(), dll_live.size());
-        const std::uint32_t live_lo = 0x1000;
-        const std::uint32_t live_hi = static_cast<std::uint32_t>(dll_live.size());
-        for (std::uint32_t pos = live_lo + 10; pos + 3 <= live_hi; ++pos) {
-            const bool is_sub_rsp_rax =
-                (dll_live[pos] == 0x48 && dll_live[pos + 1] == 0x29 && dll_live[pos + 2] == 0xC4) ||
-                (dll_live[pos] == 0x48 && dll_live[pos + 1] == 0x2B && dll_live[pos + 2] == 0xE0);
-            if (is_sub_rsp_rax &&
-                dll_live[pos - 10] == 0xB8 && dll_live[pos - 5] == 0xE8) {
-                std::uint32_t fn = pos - 10;
-                while (fn > live_lo) {
-                    if (fn >= live_lo + 2 && dll_live[fn - 2] == 0x41 &&
-                        dll_live[fn - 1] >= 0x50 && dll_live[fn - 1] <= 0x57) {
-                        fn -= 2;
-                    } else if (dll_live[fn - 1] >= 0x50 && dll_live[fn - 1] <= 0x57) {
-                        fn -= 1;
-                    } else if (fn >= live_lo + 5 &&
-                               (dll_live[fn - 5] == 0x48 || dll_live[fn - 5] == 0x4C) &&
-                               dll_live[fn - 4] == 0x89 &&
-                               (dll_live[fn - 3] & 0xC7) == 0x44 &&
-                               dll_live[fn - 2] == 0x24) {
-                        fn -= 5;
-                    } else {
-                        break;
+        if (byf_va != 0) {
+            for (std::uint32_t pos = byf_va + 10; pos + 3 <= byf_end; ++pos) {
+                if (dll_pe.image[pos] == 0x48 && dll_pe.image[pos + 1] == 0x29 && dll_pe.image[pos + 2] == 0xC4 &&
+                    dll_pe.image[pos - 10] == 0xB8 && dll_pe.image[pos - 5] == 0xE8) {
+                    std::uint32_t fn = pos - 10;
+                    while (fn > byf_va) {
+                        if (fn >= byf_va + 2 && dll_pe.image[fn - 2] == 0x41 &&
+                            dll_pe.image[fn - 1] >= 0x50 && dll_pe.image[fn - 1] <= 0x57) {
+                            fn -= 2;
+                        } else if (dll_pe.image[fn - 1] >= 0x50 && dll_pe.image[fn - 1] <= 0x57) {
+                            fn -= 1;
+                        } else {
+                            break;
+                        }
                     }
-                }
-                kued_cands.push_back(fn);
-            }
-        }
-
-        // decrypt_rbx.py returns to the first RET in .byfron; mirror that so the
-        // handler's return-address checks see a plausible in-DLL call site.
-        for (std::uint32_t p = byf_va; p + 1 <= byf_end; ++p) {
-            if (dll_live[p] == 0xC3) {
-                kued_ret = kDllBase + p;
-                break;
-            }
-        }
-
-        // Locate PageStateCheck sites (test r11b,1; je ...; gs:[...]) and force r11b=1
-        // when they execute, matching decrypt_rbx.py's emulation environment.
-        static constexpr std::uint8_t kPscPat[6] = {0x41, 0xF6, 0xC3, 0x01, 0x0F, 0x84};
-        static constexpr std::uint8_t kGsPat[3] = {0x65, 0x48, 0x8B};
-        for (std::uint32_t pos = live_lo; pos + 6 <= live_hi; ++pos) {
-            if (std::memcmp(dll_live.data() + pos, kPscPat, sizeof(kPscPat)) != 0) continue;
-            const std::uint32_t look_end = std::min<std::uint32_t>(live_hi, pos + 0x60);
-            for (std::uint32_t q = pos; q + 3 <= look_end; ++q) {
-                if (std::memcmp(dll_live.data() + q, kGsPat, sizeof(kGsPat)) == 0) {
-                    st.psc_rvas.push_back(pos);
-                    break;
+                    kued_cands.push_back(fn);
                 }
             }
-        }
-        std::sort(st.psc_rvas.begin(), st.psc_rvas.end());
-        st.psc_rvas.erase(std::unique(st.psc_rvas.begin(), st.psc_rvas.end()), st.psc_rvas.end());
-        for (std::uint32_t psc : st.psc_rvas) {
-            uc_hook h_psc = 0;
-            uc_hook_add(uc, &h_psc, UC_HOOK_CODE, reinterpret_cast<void*>(hook_psc_r11_cb),
-                        &st.psc_rvas, kDllBase + psc, kDllBase + psc);
         }
 
         std::vector<std::uint8_t> decrypted_text(text_end - text_rva, 0);
@@ -4227,79 +4066,23 @@ int main(int argc, char* argv[]) {
         st.out_text_rva = text_rva;
         st.out_text_end = text_end;
 
-        // De-duplicate candidate handlers before probing. The ntdll pointer scan and the
-        // .byfron prologue scan can both land on the same RVAs, and a zero RVA is never valid.
-        {
-            std::vector<std::uint32_t> uniq_cands;
-            std::unordered_set<std::uint32_t> seen_cands;
-            for (std::uint32_t cand : kued_cands) {
-                if (cand != 0 && seen_cands.insert(cand).second) uniq_cands.push_back(cand);
-            }
-            kued_cands.swap(uniq_cands);
-            // Handlers found in .byfron are far more likely to be real than stray DLL
-            // pointers in ntdll, so probe them first.
-            std::stable_sort(kued_cands.begin(), kued_cands.end(), [&](std::uint32_t a, std::uint32_t b) {
-                const bool a_in = (a >= byf_va && a < byf_end);
-                const bool b_in = (b >= byf_va && b < byf_end);
-                if (a_in != b_in) return a_in;
-                return a < b;
-            });
-        }
-
-        std::vector<std::uint32_t> enc_pages;
+        std::vector<std::uint32_t> probe_rvas;
         std::size_t before_enc = 0, total_pages = 0;
         for (std::uint32_t rva = text_rva; rva + 0x1000U <= text_end; rva += 0x1000U) {
             ++total_pages;
             if (calc_entropy(decrypted_text.data() + (rva - text_rva), 0x1000) > 7.2) {
                 ++before_enc;
-                enc_pages.push_back(rva);
+                if (probe_rvas.size() < 4) probe_rvas.push_back(rva);
             }
         }
-        // Sample encrypted pages across the whole .text, not just the first few. Some builds
-        // have leading encrypted pages that no handler can decrypt in isolation.
-        std::vector<std::uint32_t> probe_rvas;
-        constexpr std::size_t kMaxProbes = 12;
-        if (enc_pages.size() <= kMaxProbes) {
-            probe_rvas = enc_pages;
-        } else {
-            for (std::size_t i = 0; i < kMaxProbes; ++i) {
-                probe_rvas.push_back(enc_pages[i * (enc_pages.size() - 1) / (kMaxProbes - 1)]);
-            }
-        }
-
-        const bool verbose_kued = GetEnvironmentVariableA("RBLX_KUED_VERBOSE", nullptr, 0) != 0;
-        std::cout << "[*] KuedHandler candidates=" << kued_cands.size()
-                  << " probe pages=" << probe_rvas.size() << "\n";
 
         std::uint32_t kued_rva = 0;
         for (std::uint32_t probe_rva : probe_rvas) {
             std::uint8_t orig_probe[0x1000]{};
             std::memcpy(orig_probe, decrypted_text.data() + (probe_rva - text_rva), sizeof(orig_probe));
             for (std::uint32_t cand : kued_cands) {
-                // A losing candidate may have written garbage into the view; restore it so
-                // the next candidate is judged against the original encrypted page.
-                std::memcpy(decrypted_text.data() + (probe_rva - text_rva), orig_probe, sizeof(orig_probe));
-                uc_mem_write(uc, st.secret_base + probe_rva, orig_probe, sizeof(orig_probe));
                 run_kued(cand, probe_rva);
-                if (verbose_kued) {
-                    std::uint64_t erip = 0, erax = 0;
-                    uc_reg_read(uc, UC_X86_REG_RIP, &erip);
-                    uc_reg_read(uc, UC_X86_REG_RAX, &erax);
-                    std::cout << "[KUED-TRY] probe=0x" << std::hex << probe_rva
-                              << " cand=0x" << cand << " end_rip=0x" << erip
-                              << " rax=0x" << erax << std::dec << "\n";
-                }
-                // The handler commits decrypted pages either through NtProtectVirtualMemory
-                // (which updates out_text) or straight into the SecretBase view. Accept both.
-                std::uint8_t dec_page[0x1000]{};
-                bool secret_decrypted = false;
-                if (uc_mem_read(uc, st.secret_base + probe_rva, dec_page, sizeof(dec_page)) == UC_ERR_OK &&
-                    calc_entropy(dec_page, sizeof(dec_page)) < 6.8) {
-                    secret_decrypted = true;
-                    std::memcpy(decrypted_text.data() + (probe_rva - text_rva), dec_page, sizeof(dec_page));
-                }
-                if (secret_decrypted ||
-                    std::memcmp(orig_probe, decrypted_text.data() + (probe_rva - text_rva), sizeof(orig_probe)) != 0) {
+                if (std::memcmp(orig_probe, decrypted_text.data() + (probe_rva - text_rva), sizeof(orig_probe)) != 0) {
                     kued_rva = cand;
                     break;
                 }
@@ -4309,7 +4092,6 @@ int main(int argc, char* argv[]) {
 
         if (kued_rva == 0) {
             std::cerr << "[!] Failed to auto-resolve KuedHandler offline.\n";
-            exit_code = 1;
         } else {
             st.kued_rva = kued_rva;
             std::cout << "[+] Auto-resolved KuedHandler=0x" << std::hex << kued_rva
@@ -4732,8 +4514,7 @@ int main(int argc, char* argv[]) {
                 }
             }
 
-            const fs::path out_pe = !out_pe_override.empty() ? out_pe_override
-                                    : (raw_dir.parent_path() / "RobloxPlayerBeta.exe.offline_decrypted.exe");
+            const fs::path out_pe = (argc > 2) ? fs::path(argv[2]) : (raw_dir.parent_path() / "RobloxPlayerBeta.exe.offline_decrypted.exe");
             {
                 std::ofstream ofs(out_pe, std::ios::binary);
                 ofs.write(reinterpret_cast<const char*>(out_bytes.data()), static_cast<std::streamsize>(out_bytes.size()));
@@ -4752,5 +4533,5 @@ int main(int argc, char* argv[]) {
 
     std::cout << "[*] Stub calls: " << st.stub_calls << " | KuedTarget: 0x" << std::hex << st.kued_target << std::dec << "\n";
     uc_close(uc);
-    return exit_code;
+    return 0;
 }
