@@ -1116,12 +1116,13 @@ static void hook_veh_full_cb(uc_engine*, std::uint64_t addr, std::uint32_t, void
     std::cout << "[VEH-INSN] 0x" << std::hex << (addr - g_veh_trace_base) << std::dec << "\n";
 }
 static void hook_veh_branch_cb(uc_engine* uc, std::uint64_t addr, std::uint32_t, void*) {
-    std::uint64_t rbx = 0, rbp = 0, rax = 0, rcx = 0, r8 = 0;
+    std::uint64_t rbx = 0, rbp = 0, rax = 0, rcx = 0, r8 = 0, r9 = 0;
     uc_reg_read(uc, UC_X86_REG_RBX, &rbx);
     uc_reg_read(uc, UC_X86_REG_RBP, &rbp);
     uc_reg_read(uc, UC_X86_REG_RAX, &rax);
     uc_reg_read(uc, UC_X86_REG_RCX, &rcx);
     uc_reg_read(uc, UC_X86_REG_R8, &r8);
+    uc_reg_read(uc, UC_X86_REG_R9, &r9);
     const std::uint64_t off = addr - g_veh_trace_base;
     if (off == 0x2baULL && r8 != 0) {
         std::uint64_t expected = 0;
@@ -1134,7 +1135,8 @@ static void hook_veh_branch_cb(uc_engine* uc, std::uint64_t addr, std::uint32_t,
     }
     std::cout << "[VEH-BRANCH] off=0x" << std::hex << off
               << " rbx=0x" << rbx << " rbp=0x" << rbp
-              << " rax=0x" << rax << " rcx=0x" << rcx << std::dec << "\n";
+              << " rax=0x" << rax << " rcx=0x" << rcx
+              << " r9=0x" << r9 << std::dec << "\n";
 }
 
 static void hook_kued_write_cb(uc_engine* uc, uc_mem_type, std::uint64_t addr, int size, std::int64_t value, void* ud) {
@@ -4129,7 +4131,7 @@ int main(int argc, char* argv[]) {
                         for (std::uint32_t np : kParams) {
                             std::cout << "[VEH-TRY] code=0x" << std::hex << code
                                       << " np=" << std::dec << np << "\n";
-                            g_veh_full_trace = (code == 0xE06D7363U && np == 0U);
+                            g_veh_full_trace = (code == 0xE6E09133U && np == 0U);
                             run_kued_va(cand, kExeBase + probe_rva, 0, 8ULL, ~0ULL - 1ULL,
                                         true, code, np);
                             g_veh_full_trace = false;
