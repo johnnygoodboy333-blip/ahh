@@ -4037,15 +4037,19 @@ int main(int argc, char* argv[]) {
                         if (addr == kDllBase + 0x109e581ULL) ++trace_ep_loop;
                         if (addr == trace_ep_prev) return;
                         trace_ep_prev = addr;
-                        // Suppress the hash-loop cycle after the first few turns.
-                        if (trace_ep_loop > 3 && rva >= 0x109e510ULL && rva < 0x109e900ULL) return;
-                        std::uint64_t r12 = 0, rax = 0;
+                        const bool in_cycle = (rva == 0x109e581ULL || rva == 0x109e668ULL ||
+                                               rva == 0x109e6aaULL || rva == 0x109e764ULL ||
+                                               rva == 0x109e7cfULL || rva == 0x109e510ULL);
+                        if (trace_ep_loop > 3 && in_cycle) return;
+                        std::uint64_t r12 = 0, rax = 0, tbl = 0;
                         uc_reg_read(u, UC_X86_REG_R12, &r12);
                         uc_reg_read(u, UC_X86_REG_RAX, &rax);
+                        if (r12 >= 0x48ULL) uc_mem_read(u, r12 - 0x48ULL, &tbl, 8);
                         if (addr >= kDllBase && addr < kDllBase + 0x2000000ULL)
                             std::cout << "[EP-BLOCK] dll+0x" << std::hex << rva
                                       << " loop=" << std::dec << trace_ep_loop
-                                      << " rax=0x" << std::hex << rax << " r12=0x" << r12 << std::dec << "\n";
+                                      << " rax=0x" << std::hex << rax << " r12=0x" << r12
+                                      << " tbl[r12-0x48]=0x" << tbl << std::dec << "\n";
                         else if (addr >= kExeBase && addr < kExeBase + 0xB000000ULL)
                             std::cout << "[EP-BLOCK] exe+0x" << std::hex << (addr - kExeBase)
                                       << " loop=" << std::dec << trace_ep_loop << std::dec << "\n";
@@ -4082,6 +4086,14 @@ int main(int argc, char* argv[]) {
         std::ofstream ofs(dump_dll, std::ios::binary);
         ofs.write(reinterpret_cast<const char*>(img.data()), static_cast<std::streamsize>(img.size()));
         std::cout << "[DIAG] dumped dll -> " << dump_dll << "\n";
+        if (const char* dump_heap = std::getenv("RBLX_DUMP_HEAP")) {
+            const std::uint64_t heap_sz = (st.heap_ptr > kHeapBase) ? (st.heap_ptr - kHeapBase) : 0;
+            std::vector<std::uint8_t> himg(static_cast<std::size_t>(heap_sz), 0);
+            if (heap_sz > 0) uc_mem_read(uc, kHeapBase, himg.data(), himg.size());
+            std::ofstream hofs(dump_heap, std::ios::binary);
+            hofs.write(reinterpret_cast<const char*>(himg.data()), static_cast<std::streamsize>(himg.size()));
+            std::cout << "[DIAG] dumped heap (" << heap_sz << " bytes) -> " << dump_heap << "\n";
+        }
         if (const char* dump_exe = std::getenv("RBLX_DUMP_EXE")) {
             std::vector<std::uint8_t> eimg(exe_pe.size_of_image, 0);
             uc_mem_read(uc, kExeBase, eimg.data(), eimg.size());
