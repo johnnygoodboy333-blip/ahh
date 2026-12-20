@@ -4010,32 +4010,68 @@ int main(int argc, char* argv[]) {
     }
 
     std::cout << "[*] Running Client EP (0x" << std::hex << (kExeBase + exe_pe.ep_rva) << std::dec << ")...\n";
-    uc_hook h_trace_ep = 0;
-    static std::uint64_t trace_ep_count = 0;
+    auto ep_env_u64 = [](const char* name, std::uint64_t dflt) -> std::uint64_t {
+        const char* v = std::getenv(name);
+        return v ? std::strtoull(v, nullptr, 0) : dflt;
+    };
+    const std::uint64_t ep_rcx = ep_env_u64("RBLX_EP_RCX", kExeBase);
+    const std::uint64_t ep_rdx = ep_env_u64("RBLX_EP_RDX", 0);
+    const std::uint64_t ep_r8 = ep_env_u64("RBLX_EP_R8", 0);
+    if (std::getenv("RBLX_EP_R9")) {
+        const std::uint64_t ep_r9 = ep_env_u64("RBLX_EP_R9", 0);
+        uc_reg_write(uc, UC_X86_REG_R9, &ep_r9);
+    }
+    std::cout << "[EP-ARGS] rcx=0x" << std::hex << ep_rcx << " rdx=0x" << ep_rdx
+              << " r8=0x" << ep_r8 << std::dec << "\n";
+    uc_hook h_trace_ep = 0, h_trace_ep_wr = 0;
+    static std::uint64_t trace_ep_loop = 0;
+    static std::uint64_t trace_ep_prev = 0;
+    static std::uint64_t trace_ep_writes = 0;
     if (std::getenv("RBLX_TRACE_EP")) {
-        trace_ep_count = 0;
+        trace_ep_loop = 0;
+        trace_ep_prev = 0;
+        trace_ep_writes = 0;
         uc_hook_add(uc, &h_trace_ep, UC_HOOK_BLOCK,
                     reinterpret_cast<void*>(+[](uc_engine* u, std::uint64_t addr, std::uint32_t, void*) {
-                        if (++trace_ep_count > 200000) return;
-                        std::uint64_t rax = 0, rcx = 0, rdx = 0, r8 = 0, r9 = 0;
+                        const std::uint64_t rva = (addr >= kDllBase) ? (addr - kDllBase) : 0;
+                        if (addr == kDllBase + 0x109e581ULL) ++trace_ep_loop;
+                        if (addr == trace_ep_prev) return;
+                        trace_ep_prev = addr;
+                        // Suppress the hash-loop cycle after the first few turns.
+                        if (trace_ep_loop > 3 && rva >= 0x109e510ULL && rva < 0x109e900ULL) return;
+                        std::uint64_t r12 = 0, rax = 0;
+                        uc_reg_read(u, UC_X86_REG_R12, &r12);
                         uc_reg_read(u, UC_X86_REG_RAX, &rax);
-                        uc_reg_read(u, UC_X86_REG_RCX, &rcx);
-                        uc_reg_read(u, UC_X86_REG_RDX, &rdx);
-                        uc_reg_read(u, UC_X86_REG_R8, &r8);
-                        uc_reg_read(u, UC_X86_REG_R9, &r9);
                         if (addr >= kDllBase && addr < kDllBase + 0x2000000ULL)
-                            std::cout << "[EP-BLOCK] dll+0x" << std::hex << (addr - kDllBase)
-                                      << " rax=0x" << rax << " rcx=0x" << rcx << " rdx=0x" << rdx
-                                      << " r8=0x" << r8 << " r9=0x" << r9 << std::dec << "\n";
+                            std::cout << "[EP-BLOCK] dll+0x" << std::hex << rva
+                                      << " loop=" << std::dec << trace_ep_loop
+                                      << " rax=0x" << std::hex << rax << " r12=0x" << r12 << std::dec << "\n";
                         else if (addr >= kExeBase && addr < kExeBase + 0xB000000ULL)
                             std::cout << "[EP-BLOCK] exe+0x" << std::hex << (addr - kExeBase)
-                                      << " rax=0x" << rax << " rcx=0x" << rcx << " rdx=0x" << rdx
-                                      << " r8=0x" << r8 << " r9=0x" << r9 << std::dec << "\n";
+                                      << " loop=" << std::dec << trace_ep_loop << std::dec << "\n";
+                    }),
+                    nullptr, 1, 0);
+        uc_hook_add(uc, &h_trace_ep_wr, UC_HOOK_MEM_WRITE,
+                    reinterpret_cast<void*>(+[](uc_engine* u, uc_mem_type, std::uint64_t addr, int size, std::int64_t value, void* ud) {
+                        const bool to_exe = (addr >= kExeBase && addr < kExeBase + 0xB000000ULL);
+                        const bool to_secretish = (addr >= 0x40000000ULL && addr < 0x60000000ULL);
+                        if (!to_exe && !to_secretish) return;
+                        if (++trace_ep_writes > 200) return;
+                        std::uint64_t rip = 0;
+                        uc_reg_read(u, UC_X86_REG_RIP, &rip);
+                        std::cout << "[EP-WRITE] " << (to_exe ? "exe" : "secretish")
+                                  << " addr=0x" << std::hex << addr << " size=" << std::dec << size
+                                  << " val=0x" << std::hex << value << " rip=0x" << rip << std::dec << "\n";
                     }),
                     nullptr, 1, 0);
     }
-    call_emu(uc, st, kExeBase + exe_pe.ep_rva, kExeBase, 0, 0, 0);
+    call_emu(uc, st, kExeBase + exe_pe.ep_rva, ep_rcx, ep_rdx, ep_r8, 0);
     if (h_trace_ep) uc_hook_del(uc, h_trace_ep);
+    if (h_trace_ep_wr) uc_hook_del(uc, h_trace_ep_wr);
+    if (std::getenv("RBLX_TRACE_EP")) {
+        std::cout << "[EP-SUMMARY] loop_iters=" << trace_ep_loop
+                  << " exe/secret_writes=" << trace_ep_writes << "\n";
+    }
 
     if (const char* dump_dll = std::getenv("RBLX_DUMP_DLL")) {
         std::vector<std::uint8_t> img(dll_pe.size_of_image, 0);
