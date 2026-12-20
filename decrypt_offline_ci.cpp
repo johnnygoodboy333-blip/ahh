@@ -4010,7 +4010,32 @@ int main(int argc, char* argv[]) {
     }
 
     std::cout << "[*] Running Client EP (0x" << std::hex << (kExeBase + exe_pe.ep_rva) << std::dec << ")...\n";
+    uc_hook h_trace_ep = 0;
+    static std::uint64_t trace_ep_count = 0;
+    if (std::getenv("RBLX_TRACE_EP")) {
+        trace_ep_count = 0;
+        uc_hook_add(uc, &h_trace_ep, UC_HOOK_BLOCK,
+                    reinterpret_cast<void*>(+[](uc_engine* u, std::uint64_t addr, std::uint32_t, void*) {
+                        if (++trace_ep_count > 200000) return;
+                        std::uint64_t rax = 0, rcx = 0, rdx = 0, r8 = 0, r9 = 0;
+                        uc_reg_read(u, UC_X86_REG_RAX, &rax);
+                        uc_reg_read(u, UC_X86_REG_RCX, &rcx);
+                        uc_reg_read(u, UC_X86_REG_RDX, &rdx);
+                        uc_reg_read(u, UC_X86_REG_R8, &r8);
+                        uc_reg_read(u, UC_X86_REG_R9, &r9);
+                        if (addr >= kDllBase && addr < kDllBase + 0x2000000ULL)
+                            std::cout << "[EP-BLOCK] dll+0x" << std::hex << (addr - kDllBase)
+                                      << " rax=0x" << rax << " rcx=0x" << rcx << " rdx=0x" << rdx
+                                      << " r8=0x" << r8 << " r9=0x" << r9 << std::dec << "\n";
+                        else if (addr >= kExeBase && addr < kExeBase + 0xB000000ULL)
+                            std::cout << "[EP-BLOCK] exe+0x" << std::hex << (addr - kExeBase)
+                                      << " rax=0x" << rax << " rcx=0x" << rcx << " rdx=0x" << rdx
+                                      << " r8=0x" << r8 << " r9=0x" << r9 << std::dec << "\n";
+                    }),
+                    nullptr, 1, 0);
+    }
     call_emu(uc, st, kExeBase + exe_pe.ep_rva, kExeBase, 0, 0, 0);
+    if (h_trace_ep) uc_hook_del(uc, h_trace_ep);
 
     if (const char* dump_dll = std::getenv("RBLX_DUMP_DLL")) {
         std::vector<std::uint8_t> img(dll_pe.size_of_image, 0);
