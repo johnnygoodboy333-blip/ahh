@@ -3995,6 +3995,19 @@ int main(int argc, char* argv[]) {
                 kNtdllBase, kNtdllBase + st.ntdll_image_size - 1);
     std::cout << "[*] ntdll_kued_va=0x" << std::hex << st.ntdll_kued_va << " ntdll_sz=0x" << st.ntdll_image_size << std::dec << "\n";
     uc_hook_add(uc, &h4, UC_HOOK_INSN, reinterpret_cast<void*>(hook_syscall_cb), &st, 1, 0, UC_X86_INS_SYSCALL);
+    if (std::getenv("RBLX_TRACE_TEB_WRITES")) {
+        uc_hook h_teb_wr = 0;
+        uc_hook_add(uc, &h_teb_wr, UC_HOOK_MEM_WRITE,
+                    reinterpret_cast<void*>(+[](uc_engine* u, uc_mem_type, std::uint64_t addr, int size, std::int64_t value, void* ud) {
+                        std::uint64_t rip = 0;
+                        uc_reg_read(u, UC_X86_REG_RIP, &rip);
+                        const std::uint64_t base = (rip >= kDllBase && rip < kDllBase + 0x2000000ULL) ? (rip - kDllBase) : rip;
+                        std::cout << "[TEB-WRITE] off=0x" << std::hex << (addr - kTebBase)
+                                  << " size=" << std::dec << size << " val=0x" << std::hex << value
+                                  << " rip=" << (base < 0x2000000ULL ? "dll+" : "") << base << std::dec << "\n";
+                    }),
+                    nullptr, kTebBase, kTebBase + 0x30000ULL - 1);
+    }
 
     std::cout << "[*] Running Hyperion TLS callbacks (" << dll_pe.tls_callbacks_rva.size() << ")...\n";
     for (std::uint32_t rva : dll_pe.tls_callbacks_rva) {
@@ -4025,10 +4038,12 @@ int main(int argc, char* argv[]) {
               << " r8=0x" << ep_r8 << std::dec << "\n";
     uc_hook h_trace_ep = 0, h_trace_ep_wr = 0;
     static std::uint64_t trace_ep_loop = 0;
+    static std::uint64_t trace_ep_loop2 = 0;
     static std::uint64_t trace_ep_prev = 0;
     static std::uint64_t trace_ep_writes = 0;
     if (std::getenv("RBLX_TRACE_EP")) {
         trace_ep_loop = 0;
+        trace_ep_loop2 = 0;
         trace_ep_prev = 0;
         trace_ep_writes = 0;
         uc_hook_add(uc, &h_trace_ep, UC_HOOK_BLOCK,
@@ -4041,6 +4056,14 @@ int main(int argc, char* argv[]) {
                                                rva == 0x109e6aaULL || rva == 0x109e764ULL ||
                                                rva == 0x109e7cfULL || rva == 0x109e510ULL);
                         if (trace_ep_loop > 3 && in_cycle) return;
+                        if (addr == kDllBase + 0xff0a20ULL) ++trace_ep_loop2;
+                        const bool in_cycle2 = (rva == 0xff0a20ULL || rva == 0xff0a34ULL ||
+                                                rva == 0xff0a3aULL || rva == 0xff0a4fULL ||
+                                                rva == 0xff0a9eULL || rva == 0xff0b1dULL ||
+                                                rva == 0xff0b2bULL || rva == 0xff0b34ULL ||
+                                                rva == 0xff0becULL || rva == 0xff0c24ULL ||
+                                                rva == 0xff0c67ULL || rva == 0xff0c92ULL);
+                        if (trace_ep_loop2 > 3 && in_cycle2) return;
                         std::uint64_t r12 = 0, rax = 0, tbl = 0;
                         uc_reg_read(u, UC_X86_REG_R12, &r12);
                         uc_reg_read(u, UC_X86_REG_RAX, &rax);
@@ -4050,9 +4073,17 @@ int main(int argc, char* argv[]) {
                                       << " loop=" << std::dec << trace_ep_loop
                                       << " rax=0x" << std::hex << rax << " r12=0x" << r12
                                       << " tbl[r12-0x48]=0x" << tbl << std::dec << "\n";
-                        else if (addr >= kExeBase && addr < kExeBase + 0xB000000ULL)
+                        else if (addr >= kExeBase && addr < kExeBase + 0xB000000ULL) {
+                            std::uint64_t rcx = 0, rdx = 0, rsp = 0;
+                            uc_reg_read(u, UC_X86_REG_RCX, &rcx);
+                            uc_reg_read(u, UC_X86_REG_RDX, &rdx);
+                            uc_reg_read(u, UC_X86_REG_RSP, &rsp);
                             std::cout << "[EP-BLOCK] exe+0x" << std::hex << (addr - kExeBase)
-                                      << " loop=" << std::dec << trace_ep_loop << std::dec << "\n";
+                                      << " loop=" << std::dec << trace_ep_loop
+                                      << " loop2=" << trace_ep_loop2
+                                      << " rax=0x" << std::hex << rax << " rcx=0x" << rcx
+                                      << " rdx=0x" << rdx << " rsp=0x" << rsp << std::dec << "\n";
+                        }
                     }),
                     nullptr, 1, 0);
         uc_hook_add(uc, &h_trace_ep_wr, UC_HOOK_MEM_WRITE,
@@ -4069,11 +4100,65 @@ int main(int argc, char* argv[]) {
                     }),
                     nullptr, 1, 0);
     }
+    uc_hook h_force_dec = 0;
+    if (std::getenv("RBLX_FORCE_DEC_PATH")) {
+        uc_hook_add(uc, &h_force_dec, UC_HOOK_CODE,
+                    reinterpret_cast<void*>(+[](uc_engine* u, std::uint64_t, std::uint32_t, void*) {
+                        std::uint64_t rax = 0, r11 = 0;
+                        uc_reg_read(u, UC_X86_REG_RAX, &rax);
+                        uc_reg_read(u, UC_X86_REG_R11, &r11);
+                        std::cout << "[FORCE-DEC] at cmp r11,rax r11=0x" << std::hex << r11
+                                  << " rax=0x" << rax << " -> forcing fallthrough" << std::dec << "\n";
+                        std::uint64_t nr11 = rax + 1;
+                        uc_reg_write(u, UC_X86_REG_R11, &nr11);
+                    }),
+                    nullptr, kDllBase + 0x1003d08ULL, kDllBase + 0x1003d08ULL);
+        uc_hook_add(uc, &h_force_dec, UC_HOOK_CODE,
+                    reinterpret_cast<void*>(+[](uc_engine* u, std::uint64_t addr, std::uint32_t, void*) {
+                        std::uint64_t r11 = 0, r10 = 0, r15 = 0, rbp = 0, rcx = 0, rax = 0;
+                        uc_reg_read(u, UC_X86_REG_R11, &r11);
+                        uc_reg_read(u, UC_X86_REG_R10, &r10);
+                        uc_reg_read(u, UC_X86_REG_R15, &r15);
+                        uc_reg_read(u, UC_X86_REG_RBP, &rbp);
+                        uc_reg_read(u, UC_X86_REG_RCX, &rcx);
+                        uc_reg_read(u, UC_X86_REG_RAX, &rax);
+                        if (addr == kDllBase + 0xf677d0ULL) {
+                            std::cout << "[FORCE-CALL] entry rcx=0x" << std::hex << rcx
+                                      << " rax=0x" << rax << std::dec << "\n";
+                            return;
+                        }
+                        if (addr == kDllBase + 0xf6782aULL) {
+                            std::cout << "[FORCE-CALL] gs-read rcx(offset)=0x" << std::hex << rcx
+                                      << " r11=0x" << r11 << std::dec << "\n";
+                            return;
+                        }
+                        std::uint64_t s520 = 0, s3c8 = 0, s3b0 = 0;
+                        uc_mem_read(u, rbp + 0x520, &s520, 8);
+                        uc_mem_read(u, rbp + 0x3c8, &s3c8, 8);
+                        uc_mem_read(u, rbp + 0x3b0, &s3b0, 8);
+                        std::cout << "[FORCE-CALL] r11=0x" << std::hex << r11 << " r10=0x" << r10
+                                  << " r15=0x" << r15 << " rbp=0x" << rbp
+                                  << " [rbp+520]=0x" << s520 << " [rbp+3c8]=0x" << s3c8
+                                  << " [rbp+3b0]=0x" << s3b0 << std::dec << "\n";
+                    }),
+                    nullptr, kDllBase + 0xf677d0ULL, kDllBase + 0xf6782aULL);
+    }
+    if (std::getenv("RBLX_PLANT_TEB")) {
+        const std::uint64_t fake = emu_alloc(st, 0x1000, false);
+        const std::uint64_t stub = alloc_stub(st, "ntdll.dll", "NtProtectVirtualMemory");
+        uc_mem_write(uc, fake + 0x30, &stub, 8);
+        const std::uint64_t off = ep_env_u64("RBLX_PLANT_TEB_OFF", 0x3160);
+        uc_mem_write(uc, kTebBase + off, &fake, 8);
+        std::cout << "[PLANT-TEB] fake=0x" << std::hex << fake << " stub=0x" << stub
+                  << " off=0x" << off << std::dec << "\n";
+    }
     call_emu(uc, st, kExeBase + exe_pe.ep_rva, ep_rcx, ep_rdx, ep_r8, 0);
+    if (h_force_dec) uc_hook_del(uc, h_force_dec);
     if (h_trace_ep) uc_hook_del(uc, h_trace_ep);
     if (h_trace_ep_wr) uc_hook_del(uc, h_trace_ep_wr);
     if (std::getenv("RBLX_TRACE_EP")) {
         std::cout << "[EP-SUMMARY] loop_iters=" << trace_ep_loop
+                  << " loop2_iters=" << trace_ep_loop2
                   << " exe/secret_writes=" << trace_ep_writes << "\n";
     }
 
@@ -4086,6 +4171,13 @@ int main(int argc, char* argv[]) {
         std::ofstream ofs(dump_dll, std::ios::binary);
         ofs.write(reinterpret_cast<const char*>(img.data()), static_cast<std::streamsize>(img.size()));
         std::cout << "[DIAG] dumped dll -> " << dump_dll << "\n";
+        if (const char* dump_teb = std::getenv("RBLX_DUMP_TEB")) {
+            std::vector<std::uint8_t> timg(0x30000, 0);
+            uc_mem_read(uc, kTebBase, timg.data(), timg.size());
+            std::ofstream tofs(dump_teb, std::ios::binary);
+            tofs.write(reinterpret_cast<const char*>(timg.data()), static_cast<std::streamsize>(timg.size()));
+            std::cout << "[DIAG] dumped teb -> " << dump_teb << "\n";
+        }
         if (const char* dump_heap = std::getenv("RBLX_DUMP_HEAP")) {
             const std::uint64_t heap_sz = (st.heap_ptr > kHeapBase) ? (st.heap_ptr - kHeapBase) : 0;
             std::vector<std::uint8_t> himg(static_cast<std::size_t>(heap_sz), 0);
