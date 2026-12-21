@@ -4152,7 +4152,98 @@ int main(int argc, char* argv[]) {
         std::cout << "[PLANT-TEB] fake=0x" << std::hex << fake << " stub=0x" << stub
                   << " off=0x" << off << std::dec << "\n";
     }
+    uc_hook h_fetch = 0;
+    static std::uint64_t fetch_dispatch_count = 0;
+    if (std::getenv("RBLX_EP_FETCH_DISPATCH") && st.veh_handler >= kDllBase) {
+        auto* e_dos0 = reinterpret_cast<IMAGE_DOS_HEADER*>(exe_pe.image.data());
+        auto* e_nt0 = reinterpret_cast<IMAGE_NT_HEADERS64*>(exe_pe.image.data() + e_dos0->e_lfanew);
+        auto* e_sec0 = IMAGE_FIRST_SECTION(e_nt0);
+        std::uint64_t text_lo = kExeBase, text_hi = kExeBase;
+        for (WORD i = 0; i < e_nt0->FileHeader.NumberOfSections; ++i) {
+            if (std::strncmp(reinterpret_cast<const char*>(e_sec0[i].Name), ".text", 5) == 0) {
+                text_lo = kExeBase + e_sec0[i].VirtualAddress;
+                text_hi = text_lo + ((e_sec0[i].Misc.VirtualSize + 0xFFFULL) & ~0xFFFULL);
+                break;
+            }
+        }
+        struct FetchCtx { EmuState* st; std::uint64_t lo, hi; std::uint32_t code; std::uint32_t np; };
+        static FetchCtx fetch_ctx{&st, text_lo, text_hi, 0xC0000005U, 2U};
+        fetch_ctx = {&st, text_lo, text_hi,
+                     static_cast<std::uint32_t>(ep_env_u64("RBLX_EP_FETCH_CODE", 0xC0000005ULL)),
+                     static_cast<std::uint32_t>(ep_env_u64("RBLX_EP_FETCH_NP", 2ULL))};
+        fetch_dispatch_count = 0;
+        uc_hook_add(uc, &h_fetch, UC_HOOK_CODE,
+                    reinterpret_cast<void*>(+[](uc_engine* u, std::uint64_t addr, std::uint32_t, void* ud) {
+                        auto* fc = reinterpret_cast<FetchCtx*>(ud);
+                        if (addr < fc->lo || addr >= fc->hi) return;
+                        if (++fetch_dispatch_count > 64) return;
+                        auto* stp = fc->st;
+                        std::uint64_t rsp = 0;
+                        uc_reg_read(u, UC_X86_REG_RSP, &rsp);
+                        const std::uint64_t frame_base = (rsp - 0x800ULL) & ~0xFULL;
+                        const std::uint64_t fault_va = addr;
+                        std::vector<std::uint8_t> ctx(0x4D0, 0);
+                        *reinterpret_cast<std::uint32_t*>(ctx.data() + 0x30) = 0x10001FU;
+                        *reinterpret_cast<std::uint16_t*>(ctx.data() + 0x38) = 0x33;
+                        *reinterpret_cast<std::uint16_t*>(ctx.data() + 0x42) = 0x2B;
+                        std::uint64_t ef = 0;
+                        uc_reg_read(u, UC_X86_REG_EFLAGS, &ef);
+                        *reinterpret_cast<std::uint32_t*>(ctx.data() + 0x44) = static_cast<std::uint32_t>(ef);
+                        const int regs[16] = {
+                            UC_X86_REG_RAX, UC_X86_REG_RCX, UC_X86_REG_RDX, UC_X86_REG_RBX,
+                            UC_X86_REG_RSP, UC_X86_REG_RBP, UC_X86_REG_RSI, UC_X86_REG_RDI,
+                            UC_X86_REG_R8, UC_X86_REG_R9, UC_X86_REG_R10, UC_X86_REG_R11,
+                            UC_X86_REG_R12, UC_X86_REG_R13, UC_X86_REG_R14, UC_X86_REG_R15
+                        };
+                        for (int i = 0; i < 16; ++i) {
+                            std::uint64_t v = 0;
+                            uc_reg_read(u, regs[i], &v);
+                            *reinterpret_cast<std::uint64_t*>(ctx.data() + 0x78 + i * 8) = v;
+                        }
+                        *reinterpret_cast<std::uint64_t*>(ctx.data() + 0xF8) = fault_va;
+                        std::vector<std::uint8_t> ex(0x98, 0);
+                        *reinterpret_cast<std::uint32_t*>(ex.data() + 0x00) = fc->code;
+                        *reinterpret_cast<std::uint64_t*>(ex.data() + 0x10) = fault_va;
+                        *reinterpret_cast<std::uint32_t*>(ex.data() + 0x18) = fc->np;
+                        *reinterpret_cast<std::uint64_t*>(ex.data() + 0x20) = 8;
+                        *reinterpret_cast<std::uint64_t*>(ex.data() + 0x28) = fault_va;
+                        *reinterpret_cast<std::uint64_t*>(ex.data() + 0x38) = fault_va;
+                        uc_mem_write(u, frame_base, ctx.data(), ctx.size());
+                        uc_mem_write(u, frame_base + 0x4F0, ex.data(), ex.size());
+                        const std::uint64_t exc_rec = frame_base + 0x4F0;
+                        const std::uint64_t ctx_rec = frame_base;
+                        uc_mem_write(u, frame_base + 0x600, &exc_rec, 8);
+                        uc_mem_write(u, frame_base + 0x608, &ctx_rec, 8);
+                        const std::uint64_t ret_stop = kRetStop;
+                        uc_mem_write(u, frame_base - 8ULL, &ret_stop, 8);
+                        g_veh_fault_va = fault_va;
+                        g_veh_trace_base = stp->veh_handler;
+                        const std::uint64_t rsp_k = frame_base - 8ULL;
+                        const std::uint64_t rcx_k = frame_base + 0x600;
+                        const std::uint64_t rdx_k = frame_base;
+                        uc_reg_write(u, UC_X86_REG_RSP, &rsp_k);
+                        uc_reg_write(u, UC_X86_REG_RCX, &rcx_k);
+                        uc_reg_write(u, UC_X86_REG_RDX, &rdx_k);
+                        stp->resume_rip = stp->veh_handler;
+                        std::cout << "[FETCH-DISPATCH] fault=exe+0x" << std::hex << (fault_va - kExeBase)
+                                  << " -> veh 0x" << stp->veh_handler << std::dec << "\n";
+                        uc_emu_stop(u);
+                    }),
+                    &fetch_ctx, text_lo, text_hi - 1);
+        uc_hook h_fc1 = 0, h_fc2 = 0, h_fb1 = 0, h_fb2 = 0;
+        uc_hook_add(uc, &h_fc1, UC_HOOK_CODE, reinterpret_cast<void*>(hook_veh_cmp_cb),
+                    nullptr, st.veh_handler, st.veh_handler + 0x2000ULL);
+        uc_hook_add(uc, &h_fc2, UC_HOOK_CODE, reinterpret_cast<void*>(hook_veh_cmp2_cb),
+                    nullptr, st.veh_handler, st.veh_handler + 0x2000ULL);
+        uc_hook_add(uc, &h_fb1, UC_HOOK_CODE, reinterpret_cast<void*>(hook_veh_branch_cb),
+                    nullptr, st.veh_handler + 0x2b2ULL, st.veh_handler + 0x2b2ULL);
+        uc_hook_add(uc, &h_fb2, UC_HOOK_CODE, reinterpret_cast<void*>(hook_veh_branch_cb),
+                    nullptr, st.veh_handler + 0x2baULL, st.veh_handler + 0x2baULL);
+        std::cout << "[EP-FETCH] dispatch hook installed veh=0x" << std::hex << st.veh_handler
+                  << " text=[0x" << text_lo << ",0x" << text_hi << ")" << std::dec << "\n";
+    }
     call_emu(uc, st, kExeBase + exe_pe.ep_rva, ep_rcx, ep_rdx, ep_r8, 0);
+    if (h_fetch) uc_hook_del(uc, h_fetch);
     if (h_force_dec) uc_hook_del(uc, h_force_dec);
     if (h_trace_ep) uc_hook_del(uc, h_trace_ep);
     if (h_trace_ep_wr) uc_hook_del(uc, h_trace_ep_wr);
